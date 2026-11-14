@@ -1,27 +1,28 @@
-# M5Stack M5AtomS3R with AtomPoE (W5500) Tally & TSL 3.1 Listener
+# M5Stack M5AtomS3R with AtomPoE (W5500) Universal Tally & Cue Firmware
 
-Adapted from the M5StickC/StickC-Plus Tally Arbiter listener firmware to run natively on the **M5Stack M5AtomS3R** attached to the **AtomPoE Base (W5500)**.
+Adapted and expanded from the M5StickC/StickC-Plus Tally Arbiter listener firmware to run natively on the **M5Stack M5AtomS3R** attached to the **AtomPoE Base (W5500)**.
 
 ---
 
-## 🌟 Key Adaptations
+## 🌟 Key Adaptations & Architecture
 
-### 1. MycilaESPConnect Network & Ethernet Management
-* **Wired Ethernet Priority:** Uses `MycilaESPConnect` with `-D ESPCONNECT_ETH_SUPPORT` for the W5500 SPI Ethernet controller.
-* **Automatic Detection:** When an Ethernet cable connected to a PoE switch or injector is detected, MycilaConnect prioritizes Ethernet, fetches a DHCP IP address, and disables or shuts down AP/Captive Portal mode.
-* **Failover to Wi-Fi / AP:** If Ethernet is disconnected, it gracefully falls back to Wi-Fi or opens the captive portal for wireless configuration.
-* **Embedded Web Portal:** Built-in web dashboard on port `80` to configure Tally Arbiter IP, Socket.IO port, TSL UDP port, and view live status.
+### 1. MycilaESPConnect Network & LwIP-Safe PoE Precedence
+* **Wired Ethernet Priority:** Uses `MycilaESPConnect` (`-D ESPCONNECT_ETH_SUPPORT`) with explicit W5500 SPI initialization for IEEE 802.3af PoE Ethernet.
+* **7-Second Boot Grace Window:** Waits up to 7 seconds on boot for W5500 DHCP before engaging Wi-Fi fallback, avoiding unnecessary STA/Portal `State 2 -> 3 -> 9` churn and busy-network Core 0 IGMP panics (`igmp_lookup_group`).
+* **LwIP-Safe Precedence (`WIFI_OFF`):** Once Ethernet holds an IP, `ETH.setDefault()` keeps Socket.IO, vMix TCP, and HTTP routing on W5500 while `espConnect.end()` + `WiFi.mode(WIFI_OFF)` (never raw `esp_wifi_stop()`) power down Wi-Fi unless *Keep Wi-Fi Connected alongside PoE Ethernet* is enabled.
+* **Dedicated Web Sub-Pages (`/wifi`, `/rtpmidi`, `/manual`):**
+  * `/`: Main dashboard & non-resetting `/save` configuration (`AsyncWebServer` on port `80`).
+  * `/wifi`: Interactive 2.4 GHz AP scanner (`/api/wifi/scan`), credential management, and dual-radio toggle. On PoE, scanning temporarily switches to `WIFI_STA` and restores `WIFI_OFF` automatically.
+  * `/rtpmidi`: Bonjour (`_apple-midi._udp`) peer discovery (`/api/rtpmidi/discover`), AppleMIDI session invitations (`/api/rtpmidi/invite`), and separate Mode vs. MTC receiver ports.
 
-### 2. Double-Buffered Display (Zero Flicker)
+### 2. Double-Buffered Display & IMU Orientation
 * **Screen:** 0.85" 128×128 pixel Color LCD (GC9107 driver).
 * **Buffer Memory Calculation:**
   $$\text{Memory} = 128 \times 128 \times 2\text{ bytes (RGB565)} = 32{,}768\text{ bytes } (\approx 32\text{ KB})$$
-* **Hardware Capability:** The M5AtomS3R features an ESP32-S3FN8 with **8 MB Octal PSRAM** and **512 KB internal SRAM**.
-* **Zero Flicker Implementation:** An `M5Canvas canvas(&M5.Display)` sprite of $128 \times 128$ is allocated in memory during `setup()`. All rendering (background fills, text drawing, tally borders, clock, and channel status) is drawn into off-screen memory first, then transferred to the LCD in a single atomic SPI DMA burst (`canvas.pushSprite(0, 0)`).
-* **Safe Fallback:** If memory allocation ever fails, the firmware gracefully falls back to direct display rendering without crashing.
+* **Zero-Flicker Sprite:** An `M5Canvas canvas(&M5.Display)` sprite renders each frame off-screen and flushes atomically over SPI DMA (`canvas.pushSprite(0, 0)`), falling back cleanly to direct drawing if allocation fails.
+* **6-Axis IMU Auto-Rotation:** Calibrated specifically for M5AtomS3R (`currentRotation = 2` upright with Grove/PoE ports at the bottom; `0` inverted 180°), debounced at 200 ms.
 
-### 3. Hardware Pinout (AtomS3R + AtomPoE W5500)
-The AtomS3R connects to the AtomPoE base via internal header pins:
+### 3. Hardware Pinout (AtomS3R + AtomPoE W5500 & Grove I2C)
 
 | Function | Signal | AtomS3R GPIO | Notes |
 | :--- | :--- | :--- | :--- |
@@ -29,17 +30,26 @@ The AtomS3R connects to the AtomPoE base via internal header pins:
 | **Chip Select** | CS | **GPIO 6** | W5500 Active Low Chip Select |
 | **SPI MISO** | MISO | **GPIO 7** | W5500 Master In Slave Out |
 | **SPI MOSI** | MOSI | **GPIO 8** | W5500 Master Out Slave In |
-| **Reset** | RST | `-1` | Not wired on AtomPoE (pull-up) |
-| **Interrupt** | IRQ | `-1` | Polling mode used |
+| **Reset / IRQ** | RST / IRQ | `-1` / `-1` | Polling mode (`ETH_PHY_IRQ = -1`) |
+| **Grove I2C SDA** | SDA | **GPIO 2** | AtomENV (SHT30/SHT40 + BMP280/QMP6988) |
+| **Grove I2C SCL** | SCL | **GPIO 1** | Accessed exclusively from Core 1 `loop()` (`#include <Wire.h>`) |
 | **Power** | 5V / 3.3V | VCC / GND | Powered via PoE 48V-to-5V stepdown |
 
-### 4. Button & Interaction (Single Screen Button)
-The M5StickC had two physical side buttons. The AtomS3R features a single tactile button integrated directly beneath the front LCD screen (`M5.BtnA`):
+### 4. Dual-Core Task Isolation & Non-Resetting `/save`
+* **Core 0 (`socketTask`):** Owns all `SocketIOclient` (`socket.*`) and `vMix` TCP (`vmixClient`, port `8099`) operations, synchronizing shared tally state via `taStateMutex`.
+* **Core 1 (`loop()`):** Handles `M5.BtnA`, IMU polling, Grove I2C `readAtomEnvSensor()`, UDP packet receivers (8-packet burst draining), AppleMIDI sessions, and LCD rendering.
+* **Non-Resetting `/save`:** `POST /save` flushes the HTTP `200` response immediately and sets `needApplySavedConfig = true`, deferring IP/mDNS/AppleMIDI/socket reconfiguration by 150 ms onto Core 1 so the PoE link never drops mid-save.
 
-* **Single Click:** Toggle Channel 1 TSL Cue (`sendtally(1, state)`).
-* **Double Click:** Toggle between **Screen 0 (Tally Screen)** and **Screen 1 (Network & Diagnostics Screen)**.
-* **Hold (1.5s - 3s):** Cycle display brightness: $15\% \to 35\% \to 65\% \to 100\%$.
-* **Emergency Long Press (>7s):** Clear network preferences and reboot.
+### 5. PoE Thermal Optimization (Eco Profile)
+* **80 MHz CPU Clock Tuning:** Defaults to `80 MHz` (`Eco`), cutting CPU dynamic power while keeping the `80 MHz` APB bus at full speed for W5500 SPI.
+* **Dynamic FreeRTOS `waiti` Yield:** Yields 2 ms when idle (1 ms during animations/tickers) so the idle task halts the pipeline between packets.
+* **Intelligent Auto-Dimming:** Dims the backlight to 10% (`brightness = 25`) after 60s idle in Standby/Off and wakes instantaneously on any live cue (`Program`, `Preview`, active `Presenter_P2P` green cue, `vMix`, `Promptside`/`ETC`/`MSC`/`OSC`) or button press.
+
+### 6. Button & Interaction (`M5.BtnA`)
+* **Single Click:** Mode-aware cue/toggle/ACK (or Diagnostics screen switch in vMix action `0`).
+* **Double Click:** Toggle between **Screen 0 (Tally Screen)** and **Screen 1 (Diagnostics & Telemetry)**.
+* **Hold (>1.5s):** Cycle display brightness (`15% -> 35% -> 65% -> 100%`).
+* **Emergency Long Press (>7s):** Clear NVS preferences and reboot.
 
 ---
 
@@ -47,145 +57,63 @@ The M5StickC had two physical side buttons. The AtomS3R features a single tactil
 
 ### Option A: PlatformIO (Recommended)
 1. Install [PlatformIO IDE](https://platformio.org/) in VSCode.
-2. Clone or place this project folder in your workspace.
-3. Use the provided `platformio.ini` (which pins `m5stack/M5GFX @ 0.2.24` and `m5stack/M5Unified @ 0.2.2`).
-   *(Note: Avoid M5GFX 0.2.36 due to an upstream packaging bug with `result.hpp`). If you previously built with 0.2.36, delete the `.pio` directory first.*
-4. Connect M5AtomS3R via USB-C.
-5. Click **PlatformIO: Upload** (`pio run -t upload`).
-6. Open Serial Monitor at `115200` baud.
+2. Use the provided `platformio.ini` (pinning `m5stack/M5GFX @ 0.2.24` and `m5stack/M5Unified @ 0.2.2` to avoid upstream `M5GFX 0.2.36` `result.hpp` packaging issues).
+3. Connect M5AtomS3R via USB-C and run `pio run -t upload` with Serial Monitor at `115200` baud.
 
 ### Option B: Arduino IDE (v2.x)
-1. Add ESP32 board URL to **Preferences > Additional Boards Manager URLs**:
-2. Install **esp32** platform by Espressif (version **3.0.0 or higher** — required for native `ETH_PHY_W5500` SPI Ethernet support).
-3. Install required libraries from Library Manager:
-   * `M5Unified` & `M5GFX`
+1. Install **esp32** board package by Espressif (**v3.0.0+** for native `ETH_PHY_W5500`).
+2. Install required libraries:
+   * `M5Unified` & `M5GFX` (`0.2.2` / `0.2.24`)
    * `MycilaESPConnect`
-   * `ESPAsyncWebServer` & `AsyncTCP`
-   * `WebSockets` by Markus Sattler
-   * `Arduino_JSON` by Arduino
-4. In **Tools**:
-   * Board: `ESP32S3 Dev Module` or `M5Stack AtomS3R`
-   * PSRAM: `OPI PSRAM`
-   * Flash Size: `8MB (64Mb)`
-   * Partition Scheme: `8MB with spiffs`
-   * USB CDC On Boot: `Enabled`
-5. Compile and upload!
+   * `ESPAsyncWebServer` & `AsyncTCP` (Mathieu Carbou / ESP32Async forks)
+   * `WebSockets` (Markus Sattler)
+   * `Arduino_JSON` (note: firmware includes `<Wire.h>` at the top for AtomENV / M5Unified compatibility)
+3. Select **Tools**: Board `ESP32S3 Dev Module` or `M5Stack AtomS3R`, PSRAM `OPI PSRAM`, Flash Size `8MB (64Mb)`, Partition `8MB with spiffs`, USB CDC On Boot `Enabled`.
 
 ---
 
-## 🛠️ Arduino IDE Troubleshooting
-
-### Error: `'mbedtls_md5_starts_ret' was not declared in this scope`
-```
-c:\Users\...\Arduino\libraries\ESPAsyncWebServer\src\WebAuthentication.cpp:74:3: error: 'mbedtls_md5_starts_ret' was not declared in this scope; did you mean 'mbedtls_md5_starts'?
-```
-
-#### Cause
-Arduino-ESP32 Board Package **v3.0.0+** upgrades the core to ESP-IDF 5.x and **mbedTLS 3.x**. In mbedTLS 3.x, the deprecated wrapper functions `mbedtls_md5_starts_ret`, `mbedtls_md5_update_ret`, and `mbedtls_md5_finish_ret` were permanently deleted. Legacy versions of `me-no-dev/ESPAsyncWebServer` (abandoned in 2020) fail to compile because of these old function names.
-
-#### Solution 1: 10-Second Quick In-Place Edit (Fastest)
-1. Open the file in Notepad, VSCode, or any text editor:
-   `...\Arduino\libraries\ESPAsyncWebServer\src\WebAuthentication.cpp`
-2. Scroll to lines 74–76 inside `getMD5`:
-   **Replace:**
-   ```cpp
-   mbedtls_md5_starts_ret(&_ctx);
-   mbedtls_md5_update_ret(&_ctx, data, len);
-   mbedtls_md5_finish_ret(&_ctx, _buf);
-   ```
-   **With:**
-   ```cpp
-   mbedtls_md5_starts(&_ctx);
-   mbedtls_md5_update(&_ctx, data, len);
-   mbedtls_md5_finish(&_ctx, (unsigned char *)_buf);
-   ```
-3. Save the file and click **Verify/Compile** in Arduino IDE. It will compile cleanly!
-
-#### Solution 2: Install Modern Mathieu Carbou Fork (Permanent)
-Mathieu Carbou (the creator of `MycilaESPConnect`) maintains the modern fork of `ESPAsyncWebServer` specifically designed for Arduino-ESP32 3.x and ESP-IDF 5:
-1. Close Arduino IDE.
-2. In your `Arduino\libraries\` folder, delete the old `ESPAsyncWebServer` folder.
-3. Open Arduino IDE > **Sketch > Include Library > Manage Libraries...**
-4. Search for `ESPAsyncWebServer` and install the version by **Mathieu Carbou** (or **ESP32Async**).
-5. Also ensure `AsyncTCP` is by **Mathieu Carbou** (v3.3.0+).
+## 🛠️ Key Runtime Fixes Included
+1. **Busy-Network Core 0 Crash (`igmp_lookup_group` / `0xbaad5678`):** Solved via 7s W5500 boot grace window, `espConnect.end()`, `ArduinoOTA.setMdnsEnabled(false)`, deferred mDNS startup, and `taStateMutex` Core 0/1 isolation.
+2. **Tally Arbiter Socket.IO & Save Network Drops:** Avoids raw `esp_wifi_stop()`/`esp_wifi_start()`, preserves unchanged DHCP leases in `applyNetworkIPConfig()`, and defers `POST /save` reinitialization onto Core 1.
+3. **vMix Non-Blocking TCP:** `vmixClient` runs inside Core 0 `socketTask` with 1500 ms connect timeout and `setNoDelay(true)`.
 
 ---
 
-### Runtime Fixes (Clock Speed, Ethernet, and Port 80)
+## 🎛️ 14 Operating Modes & Cue Routing
 
-1. **Slow Clock (5-Second Stutter / Delay):**
-   * **Cause:** When offline or when the server is unreachable, `SocketIOclient` (`socket.loop()`) attempts a blocking TCP connect with a 5000ms timeout per loop iteration.
-   * **Solution:** `socket.loop()` is now gated by `if (networkConnected)`. `connectToServer()` is deferred until an IP is assigned. The clock now refreshes smoothly every second.
-
-2. **W5500 Ethernet Initialization in Arduino IDE:**
-   * **Cause:** In Arduino IDE, preprocessor macros (e.g. `#define ESPCONNECT_ETH_SUPPORT`) in a sketch do not propagate to precompiled library object files like `MycilaESPConnect.cpp`.
-   * **Solution:** Explicit hardware initialization of the SPI bus (`SPI.begin(5, 7, 8, 6)`) and Ethernet driver (`ETH.begin(ETH_PHY_W5500, 1, 6, -1, -1, SPI)`) is performed directly in `setup()` with `WiFi.onEvent()` for DHCP and link monitoring.
-
-3. **Web Interface "Connection Refused":**
-   * **Cause:** `server.begin()` was omitted in `setupWebServer()`.
-   * **Solution:** `server.begin()` is now called explicitly, making the dashboard and REST API immediately accessible on port 80 at `http://<device-ip>/`.
-
----
-
-## 🎛️ 6 Operating Modes & Return Cue Routing
-
-The device can be configured via the web portal or REST API into any of 6 distinct operational roles:
-
-| Operating Mode | Network Protocol | Screen Button Action | Control Signals | Display Behavior |
-| :--- | :--- | :--- | :--- | :--- |
-| **`TP`** | Tally Arbiter Server | Toggles Program return cue | `0x32` (Red Tally) | Multi-source bus tally & clock |
-| **`Presenter`** | Tally Arbiter Server | Toggles Preview return cue | `0x31` (Green Tally) | Multi-source bus tally & clock |
-| **`TP_P2P`** | Standalone P2P (UDP 8910) | Toggles Program to Presenter | `0x32` (Red Tally) | Flashes `>>> PRESENTER CUE! <<<` when cued |
-| **`Presenter_P2P`** | Standalone P2P (UDP 8910) | Cues paired TP console | `0x31` (Green Tally) | Lights RED (Program) / GREEN (Preview) |
-| **`ETC_CueSystem`** | ETC CueSystem UDP (Port 4000) | Sends Stage ACK to Hub | `CS,<ch>,ACK\n` | Amber (STANDBY) & Green (GO!) with [ACK] badge |
-| **`NMOS_IS07`** | AMWA NMOS IS-07 / ST 2110 | Toggles Live On-Air state | JSON state event | Red (ON AIR) / Idle with IS-04 registry sync |
+| Operating Mode | Network Protocol / Port | Screen Button Action | Display Behavior |
+| :--- | :--- | :--- | :--- |
+| **`TP`** | Tally Arbiter (Socket.IO) | Toggles Program return cue (`0x32`) | Program Red, Preview Green (`>>> PRESENTER CUE! <<<`), Aux Amber |
+| **`Presenter`** | Tally Arbiter (Socket.IO) | Toggles Preview return cue (`0x31`) | Program Red, Preview Green, Aux Amber |
+| **`TP_P2P`** | Standalone P2P (UDP `8910`) | Toggles Program (`0x32`) to Presenter | Red Program / Green Preview + `>>> PRESENTER CUE! <<<` when cued |
+| **`Presenter_P2P`** | Standalone P2P (UDP `8910`) | Toggles Green Preview (`0x31`) locally & to TP | Immediately lights **GREEN (`PREVIEW`)** on click; Red (`PROGRAM`) overrides if TP is live |
+| **`vMix`** | vMix TCP API (`8099`) | Screen switch, `PreviewInput`, or `ActiveInput` | `SUBSCRIBE TALLY` Program Red (`1`), Preview Green (`2`), Standby (`0`) |
+| **`TSL_31`** | TSL 3.1 UMD (UDP/TCP `8910`) | Screen / return | Centered source name & tally state |
+| **`TSL_50`** | TSL 5.0 Binary (UDP/TCP `8900`) | Screen / return | Filtered by Screen & Index with centered name |
+| **`OSC_CueLight`** | RSMCK iOS OSC (UDP `53000`) | Sends `/cuelight/state/[station]/ack` | Flashing Red Standby ACK, Solid Red, Green GO, top banner |
+| **`Promptside`** | Promptside OSC (UDP `8000`) | Sends `/promptside/channel/[ch]/ack 1` | Flashing Red Standby ACK, Solid Red, Green GO, scrolling cue note |
+| **`MSC_RTP_MIDI`** | MSC RP-002 over rtpMIDI (`5004`) | Configured MIDI return over `rtpMidiDataUdp` | GO (Green), STOP (Red), STANDBY+ (Flash Red), cue number |
+| **`RTP_MIDI`** | AppleMIDI / rtpMIDI (`5004`) | Configured Note/CC/PC return packet | 6-color priority (`Red > Flash Red > Green > Yellow > Blue > White`) |
+| **`OSC`** | Open Sound Control (`8000`) | Toggles return trigger | 6 tally colors + scrolling custom message ticker |
+| **`ETC_CueSystem`** | ETC CueSystem (UDP `4000`) | Sends `CS,<ch>,ACK\n` | Flashing Red Standby -> Solid Red `[ACK]`, Green GO! |
+| **`NMOS_IS07`** | AMWA NMOS IS-07 / ST 2110 (`8235`) | Toggles Live On-Air state | Red (`ON-AIR`), Green (`PREVIEW`), Amber (`AUX`) |
 
 ---
 
-## 🎭 ETC CueSystem Stage Protocol
-Direct compatibility with ETC CueSystem hubs used in theatrical productions and opera houses:
-1. **Outstation Listening:** Listens on UDP port `4000` (configurable) for standard ASCII CueSystem commands:
-   * `CS,<ch>,STANDBY` $\to$ Screen turns **Amber** with large clock and channel name.
-   * `CS,<ch>,GO` $\to$ Screen turns **Emerald Green** with "GO!" banner.
-   * `CS,<ch>,OFF` $\to$ Screen returns to idle.
-2. **Performer Acknowledgment:** When the performer or stage hand presses the AtomS3R front LCD button, the device transmits `CS,<channel>,ACK\n` back to the CueSystem Hub IP, displaying an **[ACKNOWLEDGED]** confirmation badge on-screen.
+## 🎵 Dual AppleMIDI Receivers & Global MTC (`/rtpmidi`)
+
+The firmware runs two completely independent RFC 6295 AppleMIDI receivers so SMPTE MTC timecode never collides with Tally, OSC, Promptside, or MSC traffic:
+
+1. **Mode Receiver (`rtpMidiCtrlUdp` / `rtpMidiDataUdp`, default UDP `5004` / `5005`):** Handles 6-color `RTP_MIDI` tallies, `MSC_RTP_MIDI` cues, and outgoing MIDI button return feedback wrapped in RFC 6295 RTP-MIDI packets.
+2. **Separate Global MTC Receiver (`mtcCtrlUdp` / `mtcDataUdp`, default UDP `5006` / `5007`):** Decodes Quarter-Frame (`0xF1`) and Full-Frame SysEx (`0xF0 0x7F ... 0xF7`) SMPTE timecode at 24/25/29.97DF/30 fps across all 14 operating modes whenever **MTC Reader** is enabled.
+3. Both receivers register separate `_apple-midi._udp` Bonjour sessions, support `IN`/`OK`/`BY`/`CK` AppleMIDI control handshakes, and can discover/invite hosts from `/rtpmidi`.
 
 ---
 
-## 📡 AMWA NMOS IS-07 Event & Tally (SMPTE ST 2110)
-Integrates into modern IP broadcast environments alongside SMPTE ST 2110 routing infrastructures:
-1. **IS-04 Discovery & Registration:** Points to the studio NMOS Registration Server (default port `8235`).
-2. **IS-07 State Emitter:** Emits and receives structured JSON state tally events:
-   ```json
-   {
-     "message_type": "state",
-     "source_id": "m5atoms3r-tally-source-01",
-     "topic": "device/tally/state",
-     "payload": { "value": true }
-   }
-   ```
-3. **Screen Button:** Toggles the node's broadcast state between On-Air (Red) and Off-Air (Idle).
+## 🌐 Network IP Configuration (DHCP vs. Static IP) & Zero-Conf P2P
 
----
+* **DHCP & Static IP (`NVS Preferences`):** Supports manual Static IP, Subnet Mask, Default Gateway, and Primary DNS applied to both W5500 Ethernet (`ETH.config(...)`) and Wi-Fi STA. Unchanged DHCP leases are preserved across saves.
+* **Zero-Conf P2P (`_cuelx-tally._udp` on UDP `8910`):** Advertises `role`, `mode`, `group`, and `name` TXT records for 1-click subnet pairing and isolated multi-pair Pairing Groups (e.g. `Studio-1`, `Studio-2`) with 250 ms heartbeat disconnect detection.
 
-## 🌐 Network IP Configuration (DHCP vs. Static IP)
-Studio installations often run on dedicated broadcast VLANs without DHCP servers. The firmware provides full IP stack configuration:
-* **DHCP (Automatic):** Standard dynamic address resolution from studio routers.
-* **Static IP (Manual):** Fixed network configuration persisted in NVS Preferences:
-  * **Static IP Address** (e.g. `192.168.1.150`)
-  * **Subnet Mask** (e.g. `255.255.255.0`)
-  * **Default Gateway** (e.g. `192.168.1.1`)
-  * **Primary DNS Server** (e.g. `8.8.8.8`)
-* Automatically applied to both W5500 SPI Ethernet (`ETH.config(...)`) and Wi-Fi STA before network stack initialization.
-
----
-
-## 🔍 Zero-Conf P2P Discovery & Pairing (mDNS & DNS-SD)
-
-When operating in **Presenter no Tally Arbiter** or **TP no Tally Arbiter** mode, devices communicate directly over UDP port `8910` without any external server or router configuration:
-
-1. **Service Registration:** Every device registers the DNS-SD service `_cuelx-tally._udp` on the local network along with TXT records (`role`, `mode`, `group`, `name`).
-2. **One-Click Pairing:** The embedded web portal scans the local subnet and enables instant one-click pairing.
-3. **Multi-Pair Coexistence:** Setting the **Pairing Group** (e.g., `Studio-1`, `Studio-2`) isolates multiple pairs on the same subnet without cross-talk.
 
 
