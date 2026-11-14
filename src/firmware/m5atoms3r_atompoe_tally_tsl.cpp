@@ -1311,11 +1311,11 @@ void processSingleUdpPacket(int packetSize) {
       // In P2P standalone mode:
       if (isP2PMode()) {
         if (isPresenter()) {
-          // Presenter unit receives state updates from TP:
+          // Presenter unit receives state updates from TP (Program overrides local Green Preview):
           if (redTally) {
             actualType = "\"program\"";
             actualColor = "#FF0000";
-          } else if (greenTally) {
+          } else if (greenTally || ch1state) {
             actualType = "\"preview\"";
             actualColor = "#00FF00";
           } else {
@@ -2380,7 +2380,7 @@ void renderScreen() {
     bgColor = TFT_RED;
     textColor = TFT_WHITE;
     statusLabel = isNMOSIS07() ? "ON-AIR" : (isRTPMidi() || isOSC() ? "RED" : "PROGRAM");
-  } else if (snapActualType == "\"preview\"" || (isTP() && presenterCueActive)) {
+  } else if (snapActualType == "\"preview\"" || (isTP() && presenterCueActive) || (isP2PMode() && isPresenter() && ch1state)) {
     bgColor = TFT_GREEN;
     textColor = TFT_BLACK;
     statusLabel = isRTPMidi() || isOSC() ? "GREEN" : "PREVIEW";
@@ -2613,7 +2613,7 @@ void renderScreen() {
       } else if (isPresenter()) {
         g->print("Cue(PVW): ");
         if (ch1state) {
-          g->setTextColor(TFT_GREEN, bgColor);
+          g->setTextColor((bgColor == TFT_GREEN) ? TFT_BLACK : TFT_GREEN, bgColor);
           g->print("ACTIVE");
         } else {
           g->setTextColor(textColor, bgColor);
@@ -2622,7 +2622,7 @@ void renderScreen() {
       } else {
         g->print("Return(PRG): ");
         if (ch1state) {
-          g->setTextColor(TFT_RED, bgColor);
+          g->setTextColor((bgColor == TFT_RED) ? TFT_WHITE : TFT_RED, bgColor);
           g->print("ACTIVE");
         } else {
           g->setTextColor(textColor, bgColor);
@@ -4866,6 +4866,7 @@ void loop() {
   // 0.5 Power & Thermal Management: Auto-dim display when idle in Standby / Off
   if (screen_dim_timeout_sec > 0) {
     bool isLiveOnAir = (actualType == "\"program\"" || actualType == "\"preview\"" || (isTP() && presenterCueActive) ||
+                        (isP2PMode() && isPresenter() && ch1state) ||
                         cuesystem_ack_active || promptside_state == "go" || msc_state == "go" ||
                         midi_active_red || osc_active_red || nmos_program_active || osccue_state == "go" ||
                         (isVmix() && vmix_tally_val > 0));
@@ -5046,6 +5047,19 @@ void loop() {
         } else {
           actualType = ch1state ? "\"program\"" : "";
           actualColor = ch1state ? "#FF0000" : "";
+        }
+      } else if (isP2PMode() && isPresenter()) {
+        if (taStateMutex != NULL && xSemaphoreTake(taStateMutex, pdMS_TO_TICKS(10)) == pdTRUE) {
+          if (actualType != "\"program\"") {
+            actualType = ch1state ? "\"preview\"" : "";
+            actualColor = ch1state ? "#00FF00" : "";
+          }
+          xSemaphoreGive(taStateMutex);
+        } else {
+          if (actualType != "\"program\"") {
+            actualType = ch1state ? "\"preview\"" : "";
+            actualColor = ch1state ? "#00FF00" : "";
+          }
         }
       }
       if (networkConnected) {

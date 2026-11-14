@@ -395,6 +395,9 @@ export const AtomSimulator: React.FC<AtomSimulatorProps> = ({
     if ((state.operatingMode === 'TP' || state.operatingMode === 'TP_P2P') && state.presenterCueActive && state.tallyState !== 'program') {
       return { bg: 'bg-emerald-500', text: 'text-black', isDark: false, label: 'PREVIEW' };
     }
+    if (state.operatingMode === 'Presenter_P2P' && state.isCueActive && state.tallyState !== 'program') {
+      return { bg: 'bg-emerald-500', text: 'text-black', isDark: false, label: 'PREVIEW' };
+    }
     switch (state.tallyState) {
       case 'program':
         return { bg: 'bg-red-600', text: 'text-white', isDark: true, label: 'PROGRAM' };
@@ -488,6 +491,13 @@ export const AtomSimulator: React.FC<AtomSimulatorProps> = ({
           onSendTslPacket(1, nextCue);
           if (prev.operatingMode === 'TP_P2P') {
             return { ...prev, isCueActive: nextCue, tallyState: nextCue ? 'program' : 'standby' };
+          }
+          if (prev.operatingMode === 'Presenter_P2P') {
+            return {
+              ...prev,
+              isCueActive: nextCue,
+              tallyState: prev.tallyState === 'program' ? 'program' : (nextCue ? 'preview' : 'standby')
+            };
           }
           return { ...prev, isCueActive: nextCue };
         });
