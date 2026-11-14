@@ -80,10 +80,12 @@ typedef AsyncWebServerRequest* AsyncWebServerRequestPtr;
 #include <Preferences.h>
 #include <WiFiUdp.h>
 #include <ESPmDNS.h>
+#include <mdns.h>
 #include <ArduinoOTA.h>
 #include <time.h>
 #include <esp_bt.h>
 #include <esp_wifi.h>
+#include <esp_timer.h>
 
 // ==========================================
 // TSL 3.1 Definitions & Protocol Settings
@@ -186,6 +188,17 @@ bool   midi_active_green     = false;
 bool   midi_active_yellow    = false;
 bool   midi_active_blue      = false;
 bool   midi_active_white     = false;
+String rtpmidi_session_name      = "";
+bool   rtpmidi_mdns_enabled      = true;
+String rtpmidi_peer_host         = "";
+int    rtpmidi_peer_port         = 5004;
+bool   rtpmidi_session_connected = false;
+String rtpmidi_last_sender       = "";
+IPAddress rtpmidi_peer_ip        = IPAddress(0, 0, 0, 0);
+uint16_t rtpmidi_peer_data_port  = 5005;
+WiFiUDP rtpMidiCtrlUdp;
+WiFiUDP rtpMidiDataUdp;
+uint16_t activeRtpMidiBoundPort  = 0;
 
 // OSC (Open Sound Control) Configuration & State
 int    osc_port             = 8000;              // OSC UDP port
@@ -240,9 +253,20 @@ String msc_current_cue          = "";              // Last received cue number (
 String msc_last_command         = "STOP";          // Last received command string
 String msc_state                = "off";           // "off", "standby", "go"
 
-// Wi-Fi Precedence State (disable Wi-Fi when PoE Ethernet is active)
-// MTC (MIDI Time Code) Reader (Requirement 4)
+// MTC (MIDI Time Code) Reader & Separate AppleMIDI Receiver (Requirement 4)
 bool   mtc_reader_enabled     = false;           // Display MTC instead of clock
+int    mtc_rtpmidi_port       = 5006;            // Dedicated AppleMIDI UDP control port for MTC (Data = 5007)
+String mtc_session_name       = "";              // mDNS session name for separate MTC receiver
+bool   mtc_mdns_enabled       = true;            // Advertise separate _apple-midi._udp instance for MTC
+String mtc_peer_host          = "";              // Optional remote MTC initiator IP/hostname
+int    mtc_peer_port          = 5004;            // Remote MTC peer control port
+bool   mtc_session_connected  = false;
+String mtc_last_sender        = "";
+IPAddress mtc_peer_ip         = IPAddress(0, 0, 0, 0);
+uint16_t mtc_peer_data_port   = 5005;
+WiFiUDP mtcCtrlUdp;
+WiFiUDP mtcDataUdp;
+uint16_t activeMtcBoundPort   = 0;
 String mtc_timecode_str       = "--:--:--:--";   // "HH:MM:SS:FF"
 uint8_t mtc_fps_type          = 1;               // 0=24fps, 1=25fps, 2=29.97df, 3=30fps
 unsigned long lastMTCTime     = 0;               // Timestamp of last received MTC frame
@@ -281,7 +305,13 @@ int    vmix_tally_val         = 0;               // 0=Off, 1=Program (Red), 2=Pr
 WiFiClient vmixClient;
 String vmixRxBuffer           = "";
 
-// Wi-Fi Precedence State (disable Wi-Fi when PoE Ethernet is active)
+// Wi-Fi Precedence State & Saved STA Credentials (disable Wi-Fi when PoE Ethernet is active unless keep-on is enabled)
+String wifi_ssid            = "";
+String wifi_pass            = "";
+bool   wifi_keep_on_with_poe = false;
+volatile bool wifiScanInProgress = false;
+bool   wifiWasOffBeforeScan = false;
+unsigned long wifiScanStartedAt = 0;
 bool   wifiDisabledForEth   = false;
 unsigned long lastEthCheckTime = 0;
 
@@ -346,6 +376,8 @@ volatile bool flashRequested = false;
 volatile bool needNetworkServicesInit = false;
 volatile bool needNmosDiscovery = false;
 volatile bool ethPrecedenceCheckDue = false;
+volatile bool needApplySavedConfig = false;
+unsigned long savedConfigTimestampMs = 0;
 volatile bool taConnectRequested = false;
 volatile bool taDisconnectRequested = false;
 volatile bool taSocketConnected = false;
@@ -360,9 +392,12 @@ SemaphoreHandle_t taStateMutex = NULL;
 TaskHandle_t socketTaskHandle = NULL;
 
 // Forward Declarations
+bool isEthernetActive();
 uint16_t getActiveListenPort();
 const char* getActiveRoleTag();
 int getPhysicalRotationDegrees();
+void finishTemporaryWifiScanIfNeeded();
+void applyWifiConfig();
 void startNetworkServices();
 void startEspConnectFallback();
 void applyPowerManagementConfig();
@@ -379,7 +414,19 @@ void sendMidiButtonAction(bool pressed);
 void readAtomEnvSensor();
 void processIncomingTSL();
 void processSingleUdpPacket(int packetSize);
+void sendAppleMidiInvite(WiFiUDP& sock, IPAddress targetIP, uint16_t port, uint32_t ssrc, const String& sessName);
+void registerAppleMidiMDNS();
+void startMidiReceivers();
+void connectConfiguredMidiPeers();
+bool handleAppleMidiControl(WiFiUDP& sock, uint8_t* buf, int len, IPAddress remoteIP, uint16_t remotePort,
+                            uint32_t localSSRC, const String& sessName, bool& sessionConnected,
+                            String& lastSender, IPAddress& peerIp, uint16_t& peerPort, bool isDataPort);
+int extractMidiPayloadOffset(uint8_t* buf, int len);
+void parseMtcMidiBytes(uint8_t* buf, int len, int startIdx);
+void parseTallyMidiBytes(uint8_t* buf, int len, int startIdx);
 void processRTPMidiPacket(uint8_t* buf, int len, IPAddress remoteIP, uint16_t remotePort);
+void processTallyMidiReceivers();
+void processMtcMidiReceivers();
 void processOSCPacket(uint8_t* buf, int len);
 void processTSL31Packet(uint8_t* buf, int len);
 void processTSL50Packet(uint8_t* buf, int len);
@@ -519,6 +566,10 @@ void applyNetworkIPConfig(bool force) {
   logger("[Network] Configuring DHCP (Automatic IP Assignment)", "info");
   ETH.config(IPAddress(0, 0, 0, 0), IPAddress(0, 0, 0, 0), IPAddress(0, 0, 0, 0));
   currentConfiguredDHCP = true;
+  currentConfiguredIP = "";
+  currentConfiguredMask = "";
+  currentConfiguredGW = "";
+  currentConfiguredDNS = "";
 }
 
 bool isEthernetActive() {
@@ -554,57 +605,84 @@ void applyTimezoneConfig() {
   logger(String("[Time] Timezone applied: ") + timezone_name + " (" + posix_time_zone_info + ")", "info");
 }
 
-// Requirement 6: Send User-Configured MIDI Message on Hardware Button Action
+// Requirement 6: Send User-Configured MIDI Message on Hardware Button Action (RFC 6295 RTP-MIDI)
 void sendMidiButtonAction(bool pressed) {
-  if (!networkConnected || !udpStarted || midi_btn_type == 0) return;
+  if (!networkConnected || midi_btn_type == 0) return;
 
   uint8_t ch = (midi_btn_channel >= 1 && midi_btn_channel <= 16) ? (midi_btn_channel - 1) : 0;
-  uint8_t packet[8];
-  int pLen = 0;
+  uint8_t midiBytes[4];
+  int mLen = 0;
 
   if (midi_btn_type == 1) { // Note Momentary
-    packet[0] = pressed ? (0x90 | ch) : (0x80 | ch);
-    packet[1] = midi_btn_number & 0x7F;
-    packet[2] = pressed ? (midi_btn_val_press & 0x7F) : (midi_btn_val_release & 0x7F);
-    pLen = 3;
+    midiBytes[0] = pressed ? (0x90 | ch) : (0x80 | ch);
+    midiBytes[1] = midi_btn_number & 0x7F;
+    midiBytes[2] = pressed ? (midi_btn_val_press & 0x7F) : (midi_btn_val_release & 0x7F);
+    mLen = 3;
   } else if (midi_btn_type == 2) { // Note Toggle
     if (pressed) {
       midi_btn_toggle_state = !midi_btn_toggle_state;
-      packet[0] = midi_btn_toggle_state ? (0x90 | ch) : (0x80 | ch);
-      packet[1] = midi_btn_number & 0x7F;
-      packet[2] = midi_btn_toggle_state ? (midi_btn_val_press & 0x7F) : (midi_btn_val_release & 0x7F);
-      pLen = 3;
+      midiBytes[0] = midi_btn_toggle_state ? (0x90 | ch) : (0x80 | ch);
+      midiBytes[1] = midi_btn_number & 0x7F;
+      midiBytes[2] = midi_btn_toggle_state ? (midi_btn_val_press & 0x7F) : (midi_btn_val_release & 0x7F);
+      mLen = 3;
     }
   } else if (midi_btn_type == 3) { // CC Momentary
-    packet[0] = 0xB0 | ch;
-    packet[1] = midi_btn_number & 0x7F;
-    packet[2] = pressed ? (midi_btn_val_press & 0x7F) : (midi_btn_val_release & 0x7F);
-    pLen = 3;
+    midiBytes[0] = 0xB0 | ch;
+    midiBytes[1] = midi_btn_number & 0x7F;
+    midiBytes[2] = pressed ? (midi_btn_val_press & 0x7F) : (midi_btn_val_release & 0x7F);
+    mLen = 3;
   } else if (midi_btn_type == 4) { // CC Toggle
     if (pressed) {
       midi_btn_toggle_state = !midi_btn_toggle_state;
-      packet[0] = 0xB0 | ch;
-      packet[1] = midi_btn_number & 0x7F;
-      packet[2] = midi_btn_toggle_state ? (midi_btn_val_press & 0x7F) : (midi_btn_val_release & 0x7F);
-      pLen = 3;
+      midiBytes[0] = 0xB0 | ch;
+      midiBytes[1] = midi_btn_number & 0x7F;
+      midiBytes[2] = midi_btn_toggle_state ? (midi_btn_val_press & 0x7F) : (midi_btn_val_release & 0x7F);
+      mLen = 3;
     }
   } else if (midi_btn_type == 5) { // Program Change
     if (pressed) {
-      packet[0] = 0xC0 | ch;
-      packet[1] = midi_btn_number & 0x7F;
-      pLen = 2;
+      midiBytes[0] = 0xC0 | ch;
+      midiBytes[1] = midi_btn_number & 0x7F;
+      mLen = 2;
     }
   }
 
-  if (pLen > 0) {
+  if (mLen > 0) {
+    // Wrap MIDI bytes inside RFC 6295 RTP-MIDI packet on the data port (ctrl + 1)
+    static uint16_t rtpMidiSeq = 1;
+    uint8_t rtpPkt[20];
+    rtpPkt[0] = 0x80; // V=2
+    rtpPkt[1] = 0x61; // PT=97
+    rtpPkt[2] = (rtpMidiSeq >> 8) & 0xFF;
+    rtpPkt[3] = rtpMidiSeq & 0xFF;
+    rtpMidiSeq++;
+    uint32_t ts = (uint32_t)(esp_timer_get_time() / 100ULL);
+    rtpPkt[4] = (ts >> 24) & 0xFF;
+    rtpPkt[5] = (ts >> 16) & 0xFF;
+    rtpPkt[6] = (ts >> 8) & 0xFF;
+    rtpPkt[7] = ts & 0xFF;
+    rtpPkt[8]  = 0x41; rtpPkt[9] = 0x54; rtpPkt[10] = 0x4F; rtpPkt[11] = 0x4D; // "ATOM" SSRC
+    rtpPkt[12] = (uint8_t)(mLen & 0x0F); // Short header, no delta time, Z=0
+    memcpy(rtpPkt + 13, midiBytes, mLen);
+
+    uint16_t basePort = (uint16_t)(isMSCRTPMidi() ? msc_rtpmidi_port : rtpmidi_port);
+    uint16_t targetPort = basePort + 1;
     IPAddress targetIP(255, 255, 255, 255);
-    if (pairedTargetIP.length() > 0 && pairedTargetIP != "0.0.0.0") {
+    if (rtpmidi_session_connected && rtpmidi_peer_ip != IPAddress(0, 0, 0, 0)) {
+      targetIP = rtpmidi_peer_ip;
+      targetPort = rtpmidi_peer_data_port;
+    } else if (rtpmidi_peer_host.length() > 0) {
+      if (!targetIP.fromString(rtpmidi_peer_host)) WiFi.hostByName(rtpmidi_peer_host.c_str(), targetIP);
+      targetPort = (uint16_t)(rtpmidi_peer_port + 1);
+    } else if (pairedTargetIP.length() > 0 && pairedTargetIP != "0.0.0.0") {
       targetIP.fromString(pairedTargetIP);
     }
-    udp.beginPacket(targetIP, rtpmidi_port);
-    udp.write(packet, pLen);
-    udp.endPacket();
-    logger(String("[rtpMIDI] Sent Button Action: Type=") + String(midi_btn_type) + " Num=" + String(midi_btn_number), "info");
+
+    WiFiUDP& txSock = (activeRtpMidiBoundPort > 0) ? rtpMidiDataUdp : udp;
+    txSock.beginPacket(targetIP, targetPort);
+    txSock.write(rtpPkt, 13 + mLen);
+    txSock.endPacket();
+    logger(String("[rtpMIDI] Sent Button Action -> ") + targetIP.toString() + ":" + String(targetPort), "info");
   }
 }
 
@@ -734,13 +812,13 @@ String getNetworkIPStr() {
 
 uint16_t getActiveListenPort() {
   if (isETCCueSystem()) return cuesystem_port;
-  if (isRTPMidi()) return rtpmidi_port;
-  if (isMSCRTPMidi()) return msc_rtpmidi_port;
+  if (isRTPMidi() || isMSCRTPMidi()) return (uint16_t)atoi(tallyarbiter_TSLport); // Handled by dedicated rtpMidiCtrlUdp/DataUdp
   if (isPromptside()) return promptside_port;
   if (isOSC()) return osc_port;
   if (isTSL31Listener()) return tsl31_port;
   if (isTSL50Listener()) return tsl50_port;
   if (isOSCCueLight()) return osccue_port;
+  if (isVmix()) return (uint16_t)vmix_port;
   return (uint16_t)atoi(tallyarbiter_TSLport);
 }
 
@@ -750,13 +828,47 @@ const char* getActiveRoleTag() {
   if (isETCCueSystem()) return "cue";
   if (isPromptside()) return "promptside";
   if (isMSCRTPMidi()) return "msc";
-  if (isRTPMidi()) return "midi";
+  if (isRTPMidi()) return "rtpmidi";
   if (isOSC()) return "osc";
   if (isTSL31Listener()) return "tsl31";
   if (isTSL50Listener()) return "tsl50";
   if (isOSCCueLight()) return "osccue";
   if (isVmix()) return "vmix";
-  return "nmos";
+  if (isNMOSIS07()) return "nmos";
+  return "tally";
+}
+
+void finishTemporaryWifiScanIfNeeded() {
+  if (!wifiScanInProgress) return;
+  if (millis() - wifiScanStartedAt > 15000UL) {
+    WiFi.scanDelete();
+    if (wifiWasOffBeforeScan && isEthernetActive() && !wifi_keep_on_with_poe) {
+      WiFi.enableAP(false);
+      WiFi.disconnect(false);
+      WiFi.mode(WIFI_OFF);
+      wifiDisabledForEth = true;
+    }
+    wifiWasOffBeforeScan = false;
+    wifiScanInProgress = false;
+  }
+}
+
+void applyWifiConfig() {
+  if (!isEthernetActive() || wifi_keep_on_with_poe) {
+    if (wifi_ssid.length() > 0) {
+      wifiDisabledForEth = false;
+      WiFi.mode(WIFI_STA);
+      WiFi.persistent(true);
+      WiFi.begin(wifi_ssid.c_str(), wifi_pass.c_str());
+      logger(String("[WiFi] Connecting to saved SSID: ") + wifi_ssid, "info");
+    }
+  } else if (isEthernetActive() && !wifi_keep_on_with_poe && !wifiScanInProgress) {
+    WiFi.enableAP(false);
+    WiFi.disconnect(false);
+    WiFi.mode(WIFI_OFF);
+    wifiDisabledForEth = true;
+    logger("[WiFi] PoE Ethernet active; saved Wi-Fi stored for failover (RF OFF).", "info");
+  }
 }
 
 void startEspConnectFallback() {
@@ -767,13 +879,16 @@ void startEspConnectFallback() {
   espConnect.setBlocking(false);
   espConnect.begin(listenerDeviceName.c_str(), listenerDeviceName.c_str());
   espConnectStarted = true;
+  if (wifi_ssid.length() > 0) {
+    applyWifiConfig();
+  }
 }
 
 void startNetworkServices() {
   if (!networkConnected || servicesStarted) return;
   servicesStarted = true;
 
-  configTzTime(posix_time_zone_info.c_str(), daylightOffset_sec, ntpServer1, ntpServer2);
+  applyTimezoneConfig();
 
   // Disable ArduinoOTA's internal mDNS responder so it doesn't collide with ESPmDNS on Core 0
   ArduinoOTA.setMdnsEnabled(false);
@@ -790,31 +905,58 @@ void startNetworkServices() {
     MDNS.addServiceTxt("cuelx-tally", "udp", "mode", operatingMode.c_str());
     MDNS.addServiceTxt("cuelx-tally", "udp", "group", pairingGroup.c_str());
     MDNS.addServiceTxt("cuelx-tally", "udp", "name", listenerDeviceName.c_str());
-    logger(String("[mDNS] Service _cuelx-tally._udp registered on port ") + String(mDnsPort), "info");
+    registerAppleMidiMDNS();
+    logger(String("[mDNS] Services registered at http://") + mdnsdotlocalurl + ".local", "info");
+  } else {
+    logger("[mDNS] Failed to start mDNS responder", "error");
+  }
+
+  startMidiReceivers();
+  connectConfiguredMidiPeers();
+
+  if (wifi_keep_on_with_poe && wifi_ssid.length() > 0 && WiFi.status() != WL_CONNECTED) {
+    applyWifiConfig();
   }
 }
 
-// Requirement 4 & 10: Stop ESPConnect & Wi-Fi radio cleanly when PoE Ethernet is active
-// Calls ETH.setDefault() so LwIP routes Tally Arbiter & HTTP sockets cleanly over Ethernet without IGMP/Wi-Fi state churn
+// Manage Wi-Fi power vs PoE Ethernet precedence cleanly without calling raw esp_wifi_stop()
+// (Preserves SocketIOclient LwIP esp-netif mappings over W5500 Ethernet and allows temporary AP scans)
 void checkEthernetWifiPrecedence() {
+  if (wifiScanInProgress) {
+    finishTemporaryWifiScanIfNeeded();
+    return;
+  }
+
   if (isEthernetActive()) {
-    if (!wifiDisabledForEth) {
-      wifiDisabledForEth = true;
-      ETH.setDefault();
-      if (espConnectStarted) {
-        espConnect.end();
-        espConnectStarted = false;
+    if (!wifi_keep_on_with_poe) {
+      if (!wifiDisabledForEth) {
+        wifiDisabledForEth = true;
+        ETH.setDefault();
+        if (espConnectStarted) {
+          espConnect.end();
+          espConnectStarted = false;
+        }
+        logger("[Network] PoE Ethernet active (" + ETH.localIP().toString() + "). ETH default route set; Wi-Fi radio powered down.", "info");
+        WiFi.enableAP(false);
+        WiFi.disconnect(false);
+        WiFi.mode(WIFI_OFF);
       }
-      logger("[Network] PoE Ethernet active (" + ETH.localIP().toString() + "). ETH default route set; Wi-Fi radio powered down.", "info");
-      WiFi.enableAP(false);
-      WiFi.disconnect(false);
-      WiFi.mode(WIFI_OFF);
+    } else if (wifiDisabledForEth && wifi_ssid.length() > 0) {
+      wifiDisabledForEth = false;
+      ETH.setDefault();
+      WiFi.mode(WIFI_STA);
+      WiFi.begin(wifi_ssid.c_str(), wifi_pass.c_str());
     }
   } else if (!ETH.linkUp()) {
     if (wifiDisabledForEth) {
       wifiDisabledForEth = false;
       logger("[Network] PoE Ethernet disconnected. Re-enabling Wi-Fi fallback.", "info");
-      startEspConnectFallback();
+      if (wifi_ssid.length() > 0) {
+        WiFi.mode(WIFI_STA);
+        WiFi.begin(wifi_ssid.c_str(), wifi_pass.c_str());
+      } else {
+        startEspConnectFallback();
+      }
     }
   }
 }
@@ -878,20 +1020,15 @@ void sendtally(int channel, bool live) {
   byte command[18];
   command[0] = (DISPLAY_ADDRESS + channel);
 
-  // Presenter mode: sends TSL Preview (0x31) back when button pressed!
-  // TP mode: sends TSL Program (0x32) back (as it does now)!
+  // Presenter mode: sends TSL Preview (0x31) back when button pressed, while preserving Program (0x32) if on-air!
+  // TP mode: sends TSL Program (0x32) back
   if (isPresenter()) {
-    if (live) {
-      command[1] = (FULLBRIGHT + GREENTALLY); // 0x31 (Preview)
-    } else {
-      command[1] = (FULLBRIGHT);              // 0x30 (Off)
-    }
+    uint8_t ctrl = FULLBRIGHT;
+    if (live) ctrl |= GREENTALLY;
+    if (usesTallyArbiter() && actualType == "\"program\"") ctrl |= REDTALLY;
+    command[1] = ctrl;
   } else {
-    if (live) {
-      command[1] = (FULLBRIGHT + REDTALLY);   // 0x32 (Program)
-    } else {
-      command[1] = (FULLBRIGHT);              // 0x30 (Off)
-    }
+    command[1] = live ? (FULLBRIGHT + REDTALLY) : FULLBRIGHT;
   }
 
   for (int i = 0; i < 16; i++) {
@@ -1203,53 +1340,264 @@ void processSingleUdpPacket(int packetSize) {
 
 
 // ==========================================
-// rtpMIDI / AppleMIDI Session & Data Parser
+// AppleMIDI (RFC 6295), Separate rtpMIDI Mode & Separate MTC Receivers + mDNS
 // ==========================================
-void processRTPMidiPacket(uint8_t* buf, int len, IPAddress remoteIP, uint16_t remotePort) {
-  // AppleMIDI Session Protocol Management
-  if (len >= 4 && buf[0] == 0xFF && buf[1] == 0xFF) {
-    if (buf[2] == 'I' && buf[3] == 'N') {
-      // Invitation: reply with 'OK' so DAW / AppleMIDI driver connects immediately
-      uint8_t okResp[16];
-      okResp[0] = 0xFF; okResp[1] = 0xFF;
-      okResp[2] = 'O'; okResp[3] = 'K';
-      memcpy(okResp + 4, buf + 4, 8); // Protocol version & session token
-      uint32_t localSSRC = 0x41544F4D; // "ATOM" SSRC
-      memcpy(okResp + 12, &localSSRC, 4);
-      udp.beginPacket(remoteIP, remotePort);
-      udp.write(okResp, 16);
-      udp.endPacket();
-      logger(String("[rtpMIDI] AppleMIDI session accepted from ") + remoteIP.toString() + ":" + String(remotePort), "info");
-      return;
-    } else if (buf[2] == 'C' && buf[3] == 'K') {
-      // Clock sync packet: echo back
-      uint8_t ckResp[len];
-      memcpy(ckResp, buf, len);
-      udp.beginPacket(remoteIP, remotePort);
-      udp.write(ckResp, len);
-      udp.endPacket();
-      return;
+void sendAppleMidiInvite(WiFiUDP& sock, IPAddress targetIP, uint16_t port, uint32_t ssrc, const String& sessName) {
+  if (!networkConnected) return;
+  uint8_t pkt[80];
+  pkt[0] = 0xFF; pkt[1] = 0xFF;
+  pkt[2] = 'I';  pkt[3] = 'N';
+  pkt[4] = 0x00; pkt[5] = 0x00; pkt[6] = 0x00; pkt[7] = 0x02; // Protocol Version 2
+  uint32_t tok = esp_random();
+  pkt[8]  = (tok >> 24) & 0xFF;
+  pkt[9]  = (tok >> 16) & 0xFF;
+  pkt[10] = (tok >> 8)  & 0xFF;
+  pkt[11] = tok & 0xFF;
+  pkt[12] = (ssrc >> 24) & 0xFF;
+  pkt[13] = (ssrc >> 16) & 0xFF;
+  pkt[14] = (ssrc >> 8)  & 0xFF;
+  pkt[15] = ssrc & 0xFF;
+  String safeName = sessName.length() > 0 ? sessName.substring(0, 48) : listenerDeviceName;
+  memcpy(pkt + 16, safeName.c_str(), safeName.length());
+  pkt[16 + safeName.length()] = '\0';
+  int totalLen = 16 + safeName.length() + 1;
+  sock.beginPacket(targetIP, port);
+  sock.write(pkt, totalLen);
+  sock.endPacket();
+  logger(String("[AppleMIDI] Sent IN invitation ('") + safeName + "') -> " + targetIP.toString() + ":" + String(port), "info");
+}
+
+void registerAppleMidiMDNS() {
+  // Remove previous _apple-midi._udp registrations cleanly so mode/port edits never leave stale records
+  while (mdns_service_remove("_apple-midi", "_udp") == ESP_OK) {}
+
+  if (rtpmidi_mdns_enabled && (isRTPMidi() || isMSCRTPMidi())) {
+    uint16_t modePort = (uint16_t)(isMSCRTPMidi() ? msc_rtpmidi_port : rtpmidi_port);
+    String inst = rtpmidi_session_name.length() > 0 ? rtpmidi_session_name : listenerDeviceName;
+    mdns_txt_item_t txt[] = {
+      {"role", isMSCRTPMidi() ? "msc" : "tally"},
+      {"mode", operatingMode.c_str()}
+    };
+    if (mdns_service_add(inst.c_str(), "_apple-midi", "_udp", modePort, txt, 2) == ESP_OK) {
+      logger("[mDNS] Advertised _apple-midi._udp: " + inst + " on UDP " + String(modePort), "info");
     }
   }
 
-  // MIDI Stream Parser (supports raw MIDI, RTP-MIDI payload 97, and AppleMIDI 'md' command)
+  if (mtc_mdns_enabled && mtc_reader_enabled) {
+    String mtcInst = mtc_session_name.length() > 0 ? mtc_session_name : (listenerDeviceName + "-MTC");
+    mdns_txt_item_t txt[] = {
+      {"role", "mtc"},
+      {"mode", "MTC_READER"}
+    };
+    if (mdns_service_add(mtcInst.c_str(), "_apple-midi", "_udp", (uint16_t)mtc_rtpmidi_port, txt, 2) == ESP_OK) {
+      logger("[mDNS] Advertised separate MTC _apple-midi._udp: " + mtcInst + " on UDP " + String(mtc_rtpmidi_port), "info");
+    }
+  }
+}
+
+void startMidiReceivers() {
+  uint16_t desiredTallyPort = (isRTPMidi() || isMSCRTPMidi()) ? (uint16_t)(isMSCRTPMidi() ? msc_rtpmidi_port : rtpmidi_port) : 0;
+  if (desiredTallyPort > 0) {
+    if (activeRtpMidiBoundPort != desiredTallyPort) {
+      rtpMidiCtrlUdp.stop();
+      rtpMidiDataUdp.stop();
+      rtpMidiCtrlUdp.begin(desiredTallyPort);
+      rtpMidiDataUdp.begin(desiredTallyPort + 1);
+      activeRtpMidiBoundPort = desiredTallyPort;
+      logger("[rtpMIDI] Tally/MSC receiver active on Ctrl:" + String(desiredTallyPort) + " / Data:" + String(desiredTallyPort + 1), "info");
+    }
+  } else if (activeRtpMidiBoundPort > 0) {
+    rtpMidiCtrlUdp.stop();
+    rtpMidiDataUdp.stop();
+    activeRtpMidiBoundPort = 0;
+    rtpmidi_session_connected = false;
+  }
+
+  // Dedicated MTC receiver runs globally in ANY operating mode whenever mtc_reader_enabled == true
+  bool mtcUsesOwnSocket = mtc_reader_enabled && (desiredTallyPort == 0 || (uint16_t)mtc_rtpmidi_port != desiredTallyPort);
+  if (mtcUsesOwnSocket) {
+    if (activeMtcBoundPort != (uint16_t)mtc_rtpmidi_port) {
+      mtcCtrlUdp.stop();
+      mtcDataUdp.stop();
+      mtcCtrlUdp.begin((uint16_t)mtc_rtpmidi_port);
+      mtcDataUdp.begin((uint16_t)mtc_rtpmidi_port + 1);
+      activeMtcBoundPort = (uint16_t)mtc_rtpmidi_port;
+      logger("[MTC rtpMIDI] Separate MTC receiver active on Ctrl:" + String(mtc_rtpmidi_port) + " / Data:" + String(mtc_rtpmidi_port + 1), "info");
+    }
+  } else if (activeMtcBoundPort > 0) {
+    mtcCtrlUdp.stop();
+    mtcDataUdp.stop();
+    activeMtcBoundPort = 0;
+    if (!mtc_reader_enabled) mtc_session_connected = false;
+  }
+
+  registerAppleMidiMDNS();
+}
+
+void connectConfiguredMidiPeers() {
+  if (!networkConnected) return;
+  if ((isRTPMidi() || isMSCRTPMidi()) && rtpmidi_peer_host.length() > 0 && activeRtpMidiBoundPort > 0) {
+    IPAddress targetIP;
+    if (!targetIP.fromString(rtpmidi_peer_host)) WiFi.hostByName(rtpmidi_peer_host.c_str(), targetIP);
+    if (targetIP != IPAddress(0, 0, 0, 0)) {
+      String sess = rtpmidi_session_name.length() > 0 ? rtpmidi_session_name : listenerDeviceName;
+      uint32_t ssrc = isMSCRTPMidi() ? 0x4D534331 : 0x41544F4D; // "MSC1" or "ATOM"
+      sendAppleMidiInvite(rtpMidiCtrlUdp, targetIP, (uint16_t)rtpmidi_peer_port, ssrc, sess);
+    }
+  }
+  if (mtc_reader_enabled && mtc_peer_host.length() > 0 && activeMtcBoundPort > 0) {
+    IPAddress targetIP;
+    if (!targetIP.fromString(mtc_peer_host)) WiFi.hostByName(mtc_peer_host.c_str(), targetIP);
+    if (targetIP != IPAddress(0, 0, 0, 0)) {
+      String sess = mtc_session_name.length() > 0 ? mtc_session_name : (listenerDeviceName + "-MTC");
+      sendAppleMidiInvite(mtcCtrlUdp, targetIP, (uint16_t)mtc_peer_port, 0x4D544331, sess);
+    }
+  }
+}
+
+bool handleAppleMidiControl(WiFiUDP& sock, uint8_t* buf, int len, IPAddress remoteIP, uint16_t remotePort,
+                            uint32_t localSSRC, const String& sessName, bool& sessionConnected,
+                            String& lastSender, IPAddress& peerIp, uint16_t& peerPort, bool isDataPort) {
+  if (len < 4 || buf[0] != 0xFF || buf[1] != 0xFF) return false;
+
+  if (buf[2] == 'I' && buf[3] == 'N' && len >= 16) {
+    uint8_t okResp[80];
+    okResp[0] = 0xFF; okResp[1] = 0xFF;
+    okResp[2] = 'O';  okResp[3] = 'K';
+    memcpy(okResp + 4, buf + 4, 8); // Protocol Version + Initiator Token
+    okResp[12] = (localSSRC >> 24) & 0xFF;
+    okResp[13] = (localSSRC >> 16) & 0xFF;
+    okResp[14] = (localSSRC >> 8)  & 0xFF;
+    okResp[15] = localSSRC & 0xFF;
+    String safeName = sessName.length() > 0 ? sessName.substring(0, 48) : listenerDeviceName;
+    memcpy(okResp + 16, safeName.c_str(), safeName.length());
+    okResp[16 + safeName.length()] = '\0';
+    int okLen = 16 + safeName.length() + 1;
+    sock.beginPacket(remoteIP, remotePort);
+    sock.write(okResp, okLen);
+    sock.endPacket();
+    sessionConnected = true;
+    lastSender = remoteIP.toString() + ":" + String(remotePort);
+    peerIp = remoteIP;
+    peerPort = isDataPort ? remotePort : (remotePort + 1);
+    logger(String("[AppleMIDI] Accepted IN ('") + safeName + "') from " + lastSender, "info");
+    return true;
+  } else if (buf[2] == 'O' && buf[3] == 'K' && len >= 16) {
+    sessionConnected = true;
+    lastSender = remoteIP.toString() + ":" + String(remotePort);
+    peerIp = remoteIP;
+    peerPort = isDataPort ? remotePort : (remotePort + 1);
+    logger(String("[AppleMIDI] Peer accepted our invite (OK) from ") + lastSender, "info");
+    return true;
+  } else if (buf[2] == 'B' && buf[3] == 'Y') {
+    sessionConnected = false;
+    logger(String("[AppleMIDI] Session ended (BY) by ") + remoteIP.toString(), "info");
+    return true;
+  } else if (buf[2] == 'C' && buf[3] == 'K' && len >= 36) {
+    uint8_t ckResp[36];
+    memcpy(ckResp, buf, 36);
+    uint8_t count = ckResp[12];
+    if (count < 2) {
+      ckResp[12] = count + 1;
+      ckResp[8]  = (localSSRC >> 24) & 0xFF;
+      ckResp[9]  = (localSSRC >> 16) & 0xFF;
+      ckResp[10] = (localSSRC >> 8)  & 0xFF;
+      ckResp[11] = localSSRC & 0xFF;
+      uint64_t ts10k = (uint64_t)(esp_timer_get_time() / 100ULL);
+      int tsOffset = (count == 0) ? 20 : 28;
+      for (int b = 0; b < 8; b++) {
+        ckResp[tsOffset + b] = (uint8_t)((ts10k >> ((7 - b) * 8)) & 0xFF);
+      }
+      sock.beginPacket(remoteIP, remotePort);
+      sock.write(ckResp, 36);
+      sock.endPacket();
+    }
+    return true;
+  }
+  return true;
+}
+
+int extractMidiPayloadOffset(uint8_t* buf, int len) {
+  // RFC 6295 RTP-MIDI packet: V=2 (0x80), PT=97 (0x61), 12-byte RTP header + command section
+  if (len >= 13 && (buf[0] & 0xC0) == 0x80 && (buf[1] & 0x7F) == 0x61) {
+    int csrcCount = buf[0] & 0x0F;
+    int idx = 12 + csrcCount * 4;
+    if (idx >= len) return len;
+    uint8_t cmdHdr = buf[idx];
+    bool longHdr = (cmdHdr & 0x80) != 0;
+    bool hasDelta = (cmdHdr & 0x40) != 0;
+    int midiLen = 0;
+    if (longHdr && idx + 1 < len) {
+      midiLen = ((cmdHdr & 0x0F) << 8) | buf[idx + 1];
+      idx += 2;
+    } else {
+      midiLen = cmdHdr & 0x0F;
+      idx += 1;
+    }
+    if (midiLen == 0 || idx >= len) return len;
+    if (hasDelta) {
+      while (idx < len && (buf[idx] & 0x80) != 0) idx++;
+      if (idx < len) idx++;
+    }
+    return idx;
+  }
+  return 0; // Raw MIDI-over-UDP fallback
+}
+
+void parseMtcMidiBytes(uint8_t* buf, int len, int startIdx) {
+  for (int i = startIdx; i < len; i++) {
+    uint8_t b = buf[i];
+    if (b == 0xF1 && i + 1 < len) {
+      // Requirement 4: MIDI Time Code (MTC) Quarter-Frame Parser
+      uint8_t qData = buf[i + 1];
+      uint8_t piece = (qData >> 4) & 0x07;
+      uint8_t val = qData & 0x0F;
+      mtc_qframe_pieces[piece] = val;
+      if (piece == 7) {
+        int frames  = mtc_qframe_pieces[0] | (mtc_qframe_pieces[1] << 4);
+        int seconds = mtc_qframe_pieces[2] | (mtc_qframe_pieces[3] << 4);
+        int minutes = mtc_qframe_pieces[4] | (mtc_qframe_pieces[5] << 4);
+        int hours   = mtc_qframe_pieces[6] | ((mtc_qframe_pieces[7] & 0x01) << 4);
+        mtc_fps_type = (mtc_qframe_pieces[7] >> 1) & 0x03;
+        char tcBuf[16];
+        snprintf(tcBuf, sizeof(tcBuf), "%02d:%02d:%02d:%02d", hours, minutes, seconds, frames);
+        mtc_timecode_str = String(tcBuf);
+        lastMTCTime = millis();
+        if (mtc_reader_enabled && currentScreen == 0) renderScreen();
+      }
+      i += 1;
+    } else if (b == 0xF0 && i + 8 < len && buf[i+1] == 0x7F && buf[i+3] == 0x01 && buf[i+4] == 0x01) {
+      // Requirement 4: MTC Full-Frame SysEx Parser
+      int hours   = buf[i+5] & 0x1F;
+      mtc_fps_type = (buf[i+5] >> 5) & 0x03;
+      int minutes = buf[i+6];
+      int seconds = buf[i+7];
+      int frames  = buf[i+8];
+      char tcBuf[16];
+      snprintf(tcBuf, sizeof(tcBuf), "%02d:%02d:%02d:%02d", hours, minutes, seconds, frames);
+      mtc_timecode_str = String(tcBuf);
+      lastMTCTime = millis();
+      if (mtc_reader_enabled && currentScreen == 0) renderScreen();
+      i += 8;
+    }
+  }
+}
+
+void parseTallyMidiBytes(uint8_t* buf, int len, int startIdx) {
   int targetCh = (rtpmidi_channel == 0) ? -1 : (rtpmidi_channel - 1);
 
-  for (int i = 0; i < len; i++) {
+  for (int i = startIdx; i < len; i++) {
     uint8_t b = buf[i];
-    // Check if this is a MIDI status byte
     if ((b & 0x80) != 0 && b < 0xF0) {
       uint8_t cmd = b & 0xF0;
       uint8_t ch = b & 0x0F;
 
       if (targetCh == -1 || ch == targetCh) {
         if (cmd == 0x90 && i + 2 < len) {
-          // Note On
           int note = buf[i + 1];
           int vel  = buf[i + 2];
           bool on = (vel > 0);
-
-          if (rtpmidi_trigger_type == 0) { // Note mode
+          if (rtpmidi_trigger_type == 0) {
             if (note == rtpmidi_num_red)       midi_active_red = on;
             if (note == rtpmidi_num_flash_red) midi_active_flash_red = on;
             if (note == rtpmidi_num_green)     midi_active_green = on;
@@ -1259,7 +1607,6 @@ void processRTPMidiPacket(uint8_t* buf, int len, IPAddress remoteIP, uint16_t re
           }
           i += 2;
         } else if (cmd == 0x80 && i + 2 < len) {
-          // Note Off
           int note = buf[i + 1];
           if (rtpmidi_trigger_type == 0) {
             if (note == rtpmidi_num_red)       midi_active_red = false;
@@ -1271,12 +1618,10 @@ void processRTPMidiPacket(uint8_t* buf, int len, IPAddress remoteIP, uint16_t re
           }
           i += 2;
         } else if (cmd == 0xB0 && i + 2 < len) {
-          // Control Change (CC)
           int ccNum = buf[i + 1];
           int ccVal = buf[i + 2];
           bool on = (ccVal >= 64);
-
-          if (rtpmidi_trigger_type == 1) { // CC mode
+          if (rtpmidi_trigger_type == 1) {
             if (ccNum == rtpmidi_num_red)       midi_active_red = on;
             if (ccNum == rtpmidi_num_flash_red) midi_active_flash_red = on;
             if (ccNum == rtpmidi_num_green)     midi_active_green = on;
@@ -1286,9 +1631,8 @@ void processRTPMidiPacket(uint8_t* buf, int len, IPAddress remoteIP, uint16_t re
           }
           i += 2;
         } else if (cmd == 0xC0 && i + 1 < len) {
-          // Program Change (PC)
           int pcNum = buf[i + 1];
-          if (rtpmidi_trigger_type == 2) { // PC mode
+          if (rtpmidi_trigger_type == 2) {
             midi_active_red       = (pcNum == rtpmidi_num_red);
             midi_active_flash_red = (pcNum == rtpmidi_num_flash_red);
             midi_active_green     = (pcNum == rtpmidi_num_green);
@@ -1299,46 +1643,90 @@ void processRTPMidiPacket(uint8_t* buf, int len, IPAddress remoteIP, uint16_t re
           i += 1;
         }
       }
-    } else if (b == 0xF1 && i + 1 < len) {
-      // Requirement 4: MIDI Time Code (MTC) Quarter-Frame Parser
-      uint8_t qData = buf[i + 1];
-      uint8_t piece = (qData >> 4) & 0x07;
-      uint8_t val = qData & 0x0F;
-      mtc_qframe_pieces[piece] = val;
-      if (piece == 7) {
-        int frames = mtc_qframe_pieces[0] | (mtc_qframe_pieces[1] << 4);
-        int seconds = mtc_qframe_pieces[2] | (mtc_qframe_pieces[3] << 4);
-        int minutes = mtc_qframe_pieces[4] | (mtc_qframe_pieces[5] << 4);
-        int hours = mtc_qframe_pieces[6] | ((mtc_qframe_pieces[7] & 0x01) << 4);
-        mtc_fps_type = (mtc_qframe_pieces[7] >> 1) & 0x03;
-        char tcBuf[16];
-        snprintf(tcBuf, sizeof(tcBuf), "%02d:%02d:%02d:%02d", hours, minutes, seconds, frames);
-        mtc_timecode_str = String(tcBuf);
-        lastMTCTime = millis();
-        if (mtc_reader_enabled && currentScreen == 0) {
-          renderScreen();
-        }
-      }
-      i += 1;
-    } else if (b == 0xF0 && i + 8 < len && buf[i+1] == 0x7F && buf[i+3] == 0x01 && buf[i+4] == 0x01) {
-      // Requirement 4: MTC Full-Frame SysEx Parser
-      int hours = buf[i+5] & 0x1F;
-      mtc_fps_type = (buf[i+5] >> 5) & 0x03;
-      int minutes = buf[i+6];
-      int seconds = buf[i+7];
-      int frames = buf[i+8];
-      char tcBuf[16];
-      snprintf(tcBuf, sizeof(tcBuf), "%02d:%02d:%02d:%02d", hours, minutes, seconds, frames);
-      mtc_timecode_str = String(tcBuf);
-      lastMTCTime = millis();
-      if (mtc_reader_enabled && currentScreen == 0) {
-        renderScreen();
-      }
-      i += 8;
     }
   }
-
   evaluateRTPMidiState();
+}
+
+void processRTPMidiPacket(uint8_t* buf, int len, IPAddress remoteIP, uint16_t remotePort) {
+  int startIdx = extractMidiPayloadOffset(buf, len);
+  if (startIdx < len) parseTallyMidiBytes(buf, len, startIdx);
+}
+
+void processTallyMidiReceivers() {
+  if (activeRtpMidiBoundPort == 0) return;
+  uint8_t buf[512];
+  String sess = rtpmidi_session_name.length() > 0 ? rtpmidi_session_name : listenerDeviceName;
+  uint32_t ssrc = isMSCRTPMidi() ? 0x4D534331 : 0x41544F4D; // "MSC1" or "ATOM"
+
+  // Control Port (e.g. 5004)
+  int pktSize = rtpMidiCtrlUdp.parsePacket();
+  while (pktSize > 0) {
+    int len = rtpMidiCtrlUdp.read(buf, sizeof(buf));
+    if (len > 0) {
+      handleAppleMidiControl(rtpMidiCtrlUdp, buf, len, rtpMidiCtrlUdp.remoteIP(), rtpMidiCtrlUdp.remotePort(),
+                             ssrc, sess, rtpmidi_session_connected, rtpmidi_last_sender,
+                             rtpmidi_peer_ip, rtpmidi_peer_data_port, false);
+    }
+    pktSize = rtpMidiCtrlUdp.parsePacket();
+  }
+
+  // Data Port (e.g. 5005)
+  pktSize = rtpMidiDataUdp.parsePacket();
+  while (pktSize > 0) {
+    int len = rtpMidiDataUdp.read(buf, sizeof(buf));
+    if (len > 0) {
+      if (!handleAppleMidiControl(rtpMidiDataUdp, buf, len, rtpMidiDataUdp.remoteIP(), rtpMidiDataUdp.remotePort(),
+                                  ssrc, sess, rtpmidi_session_connected, rtpmidi_last_sender,
+                                  rtpmidi_peer_ip, rtpmidi_peer_data_port, true)) {
+        if (isMSCRTPMidi()) {
+          processMSCRTPMidiPacket(buf, len, rtpMidiDataUdp.remoteIP(), rtpMidiDataUdp.remotePort());
+        } else {
+          processRTPMidiPacket(buf, len, rtpMidiDataUdp.remoteIP(), rtpMidiDataUdp.remotePort());
+        }
+        // Fallback if user intentionally matched MTC port to active tally port
+        if (mtc_reader_enabled && activeMtcBoundPort == 0) {
+          int off = extractMidiPayloadOffset(buf, len);
+          if (off < len) parseMtcMidiBytes(buf, len, off);
+        }
+      }
+    }
+    pktSize = rtpMidiDataUdp.parsePacket();
+  }
+}
+
+void processMtcMidiReceivers() {
+  if (!mtc_reader_enabled || activeMtcBoundPort == 0) return;
+  uint8_t buf[512];
+  String sess = mtc_session_name.length() > 0 ? mtc_session_name : (listenerDeviceName + "-MTC");
+  const uint32_t mtcSSRC = 0x4D544331; // "MTC1"
+
+  // Dedicated MTC Control Port (e.g. 5006)
+  int pktSize = mtcCtrlUdp.parsePacket();
+  while (pktSize > 0) {
+    int len = mtcCtrlUdp.read(buf, sizeof(buf));
+    if (len > 0) {
+      handleAppleMidiControl(mtcCtrlUdp, buf, len, mtcCtrlUdp.remoteIP(), mtcCtrlUdp.remotePort(),
+                             mtcSSRC, sess, mtc_session_connected, mtc_last_sender,
+                             mtc_peer_ip, mtc_peer_data_port, false);
+    }
+    pktSize = mtcCtrlUdp.parsePacket();
+  }
+
+  // Dedicated MTC Data Port (e.g. 5007)
+  pktSize = mtcDataUdp.parsePacket();
+  while (pktSize > 0) {
+    int len = mtcDataUdp.read(buf, sizeof(buf));
+    if (len > 0) {
+      if (!handleAppleMidiControl(mtcDataUdp, buf, len, mtcDataUdp.remoteIP(), mtcDataUdp.remotePort(),
+                                  mtcSSRC, sess, mtc_session_connected, mtc_last_sender,
+                                  mtc_peer_ip, mtc_peer_data_port, true)) {
+        int off = extractMidiPayloadOffset(buf, len);
+        if (off < len) parseMtcMidiBytes(buf, len, off);
+      }
+    }
+    pktSize = mtcDataUdp.parsePacket();
+  }
 }
 
 // Evaluate rtpMIDI Priority: Red > Flashing Red > Green > Yellow > Blue > White > Off
@@ -1732,30 +2120,8 @@ void sendPromptsideAck() {
 // MIDI Show Control (MSC) over rtpMIDI Parser (RP-002)
 // ==========================================
 void processMSCRTPMidiPacket(uint8_t* buf, int len, IPAddress remoteIP, uint16_t remotePort) {
-  if (len >= 4 && buf[0] == 0xFF && buf[1] == 0xFF) {
-    if (buf[2] == 'I' && buf[3] == 'N') {
-      uint8_t okResp[16];
-      okResp[0] = 0xFF; okResp[1] = 0xFF;
-      okResp[2] = 'O'; okResp[3] = 'K';
-      memcpy(okResp + 4, buf + 4, 8);
-      uint32_t localSSRC = 0x4D534331;
-      memcpy(okResp + 12, &localSSRC, 4);
-      udp.beginPacket(remoteIP, remotePort);
-      udp.write(okResp, 16);
-      udp.endPacket();
-      logger(String("[MSC rtpMIDI] AppleMIDI session accepted from ") + remoteIP.toString() + ":" + String(remotePort), "info");
-      return;
-    } else if (buf[2] == 'C' && buf[3] == 'K') {
-      uint8_t ckResp[len];
-      memcpy(ckResp, buf, len);
-      udp.beginPacket(remoteIP, remotePort);
-      udp.write(ckResp, len);
-      udp.endPacket();
-      return;
-    }
-  }
-
-  for (int i = 0; i < len - 5; i++) {
+  int startIdx = extractMidiPayloadOffset(buf, len);
+  for (int i = startIdx; i < len - 5; i++) {
     if (buf[i] == 0xF0 && buf[i+1] == 0x7F) {
       uint8_t devId = buf[i+2];
       uint8_t subId1 = buf[i+3];
@@ -2014,7 +2380,7 @@ void renderScreen() {
     bgColor = TFT_RED;
     textColor = TFT_WHITE;
     statusLabel = isNMOSIS07() ? "ON-AIR" : (isRTPMidi() || isOSC() ? "RED" : "PROGRAM");
-  } else if (snapActualType == "\"preview\"") {
+  } else if (snapActualType == "\"preview\"" || (isTP() && presenterCueActive)) {
     bgColor = TFT_GREEN;
     textColor = TFT_BLACK;
     statusLabel = isRTPMidi() || isOSC() ? "GREEN" : "PREVIEW";
@@ -2240,7 +2606,7 @@ void renderScreen() {
         g->print("Prg/Pvw/Aux");
       } else if (isRTPMidi()) {
         g->setTextColor(textColor, bgColor);
-        g->print("AppleMIDI 5004");
+        g->print(rtpmidi_session_connected ? rtpmidi_last_sender.substring(0, 19) : (String("AppleMIDI :") + String(rtpmidi_port)));
       } else if (isOSC()) {
         g->setTextColor(textColor, bgColor);
         g->print(osc_prefix.substring(0, 14));
@@ -2402,7 +2768,9 @@ void renderScreen() {
       g->setCursor(4, 68);
       g->print("MTC:  ");
       if (mtc_reader_enabled) {
-        g->println(mtc_timecode_str);
+        g->print(mtc_timecode_str);
+        g->print(" :");
+        g->println(mtc_rtpmidi_port);
       } else {
         g->print("TZ: ");
         g->println(timezone_name.substring(0, 14));
@@ -2521,10 +2889,13 @@ void setupWebServer() {
                     ".peer-item{background:#0f172a;border:1px solid #334155;border-radius:8px;padding:10px;margin-top:8px;display:flex;justify-content:space-between;align-items:center}"
                     ".peer-info{font-size:13px}.peer-name{font-weight:700;color:#e2e8f0}.peer-sub{font-size:11px;color:#94a3b8}"
                     ".btn-pair{padding:6px 12px;font-size:12px;background:#7c3aed;border-radius:4px}.btn-pair:hover{background:#6d28d9}"
-                    ".grid-2{display:grid;grid-template-columns:1fr 1fr;gap:12px}"
+                    ".grid-2{display:grid;grid-template-columns:1fr 1fr;gap:12px}.grid-3{display:grid;grid-template-columns:1fr 1fr 1fr;gap:10px}"
+                    ".nav{display:flex;gap:8px;margin-bottom:14px;flex-wrap:wrap}"
+                    ".nav a{background:#1e293b;border:1px solid #334155;color:#cbd5e1;padding:6px 12px;border-radius:6px;text-decoration:none;font-size:12px;font-weight:600}"
                     ".section-box{background:#172033;border:1px solid #334155;border-radius:8px;padding:14px;margin-top:14px}"
                     ".hint{font-size:12px;color:#94a3b8;margin-top:4px}"
                     "</style></head><body>"
+                    "<div class='nav'><a href='/' style='border-color:#38bdf8;color:#38bdf8;'>Dashboard</a><a href='/wifi'>Wi-Fi Config &amp; Scan</a><a href='/rtpmidi'>rtpMIDI &amp; MTC</a><a href='/manual' target='_blank'>User Manual</a></div>"
                     "<div class='card'>"
                     "<h1>M5AtomS3R PoE Tally & Cue</h1>"
                     "<h2>Broadcast Cue & Tally Controller</h2>"
@@ -2555,11 +2926,12 @@ void setupWebServer() {
     html += F("</strong> | CPU: <strong>");
     html += String(cpu_freq_mhz);
     html += F(" MHz</strong> | Radios: <strong>");
-    html += wifiDisabledForEth ? "<span class='badge badge-blue'>OFF (PoE Link)</span>" : "<span class='badge badge-purple'>Wi-Fi Active</span>";
+    html += wifiDisabledForEth ? "<span class='badge badge-blue'>OFF (PoE Link)</span>" : (wifi_keep_on_with_poe ? "<span class='badge badge-green'>Wi-Fi Dual-Active</span>" : "<span class='badge badge-purple'>Wi-Fi Active</span>");
     html += F("</strong> | Display: <strong>");
     html += screen_dimmed ? "Auto-Dimmed (10%)" : "Active";
     html += F("</strong></p>"
-              "<p style='margin:8px 0 0 0;'><a href='/manual' target='_blank' style='color:#38bdf8;text-decoration:none;font-weight:600;font-size:13px;'>&#128214; View Full HTML User Manual & Documentation &rarr;</a></p>"
+              "<p style='margin:8px 0 0 0;'><a href='/wifi' style='color:#34d399;text-decoration:none;font-weight:600;font-size:13px;margin-right:12px;'>&#128246; Wi-Fi AP Scanner &rarr;</a>"
+              "<a href='/rtpmidi' style='color:#a78bfa;text-decoration:none;font-weight:600;font-size:13px;'>&#127925; rtpMIDI &amp; MTC mDNS &rarr;</a></p>"
               "</div><div class='card'>"
               "<form action='/save' method='POST'>"
               "<h2>Operating Mode & Role</h2>"
@@ -3221,6 +3593,19 @@ void setupWebServer() {
       obj["actualColor"] = actualColor;
     }
     obj["doubleBuffer"] = doubleBufferEnabled;
+    obj["wifiSsid"] = wifi_ssid;
+    obj["wifiKeepOn"] = wifi_keep_on_with_poe;
+    obj["rtpMidiSession"] = rtpmidi_session_name;
+    obj["rtpMidiMdns"] = rtpmidi_mdns_enabled;
+    obj["rtpMidiPeerHost"] = rtpmidi_peer_host;
+    obj["rtpMidiPeerPort"] = rtpmidi_peer_port;
+    obj["rtpMidiConnected"] = rtpmidi_session_connected;
+    obj["mtcPort"] = mtc_rtpmidi_port;
+    obj["mtcSession"] = mtc_session_name;
+    obj["mtcMdns"] = mtc_mdns_enabled;
+    obj["mtcPeerHost"] = mtc_peer_host;
+    obj["mtcPeerPort"] = mtc_peer_port;
+    obj["mtcConnected"] = mtc_session_connected;
     obj["mode"] = isEthernetActive() ? "ETH" : "WIFI";
     obj["ip"] = getNetworkIPStr();
     request->send(200, "application/json", JSON.stringify(obj));
@@ -3261,6 +3646,357 @@ void setupWebServer() {
     request->send(200, "application/json", json);
   });
 
+  // ==========================================
+  // Dedicated Wi-Fi Configuration & AP Scanner (/wifi)
+  // ==========================================
+  server.on("/wifi", HTTP_GET, [](AsyncWebServerRequest *request) {
+    String wHtml = F("<!DOCTYPE html><html><head><meta name='viewport' content='width=device-width,initial-scale=1'>"
+                     "<title>Wi-Fi Config - M5AtomS3R PoE</title><style>"
+                     "body{font-family:-apple-system,BlinkMacSystemFont,sans-serif;background:#0f172a;color:#f1f5f9;padding:16px;max-width:660px;margin:auto}"
+                     ".card{background:#1e293b;border:1px solid #334155;border-radius:12px;padding:20px;margin-bottom:16px}"
+                     "h1{font-size:20px;margin:0 0 6px 0;color:#38bdf8}h2{font-size:15px;color:#94a3b8;margin:0 0 12px 0;text-transform:uppercase}"
+                     "label{display:block;margin-top:12px;font-size:12px;font-weight:600;color:#94a3b8;text-transform:uppercase}"
+                     "input,select{width:100%;box-sizing:border-box;background:#0f172a;border:1px solid #475569;color:#f8fafc;padding:10px;border-radius:6px;margin-top:4px;font-size:14px}"
+                     "button{background:#0284c7;color:#fff;font-weight:600;padding:10px 14px;border:none;border-radius:6px;cursor:pointer;font-size:13px}"
+                     ".btn-scan{background:#059669;width:100%}.btn-save{background:#2563eb;width:100%;margin-top:16px}.btn-del{background:#dc2626;margin-top:10px;width:100%}"
+                     ".ap-item{background:#0f172a;border:1px solid #334155;border-radius:8px;padding:10px;margin-top:8px;display:flex;justify-content:space-between;align-items:center;cursor:pointer}"
+                     ".ap-item:hover{border-color:#38bdf8}.nav{display:flex;gap:8px;margin-bottom:14px;flex-wrap:wrap}"
+                     ".nav a{background:#1e293b;border:1px solid #334155;color:#cbd5e1;padding:6px 12px;border-radius:6px;text-decoration:none;font-size:12px;font-weight:600}"
+                     ".badge{display:inline-block;padding:2px 8px;border-radius:9999px;font-size:11px;font-weight:700;background:#0284c7;color:#fff}"
+                     "</style></head><body>"
+                     "<div class='nav'><a href='/'>&larr; Dashboard</a><a href='/wifi' style='border-color:#38bdf8;color:#38bdf8;'>Wi-Fi Config</a><a href='/rtpmidi'>rtpMIDI &amp; MTC</a></div>"
+                     "<div class='card'><h1>Wi-Fi Configuration &amp; Access Point Scanner</h1>"
+                     "<p style='font-size:13px;color:#cbd5e1;'>PoE Link: <span class='badge'>");
+    wHtml += isEthernetActive() ? "Ethernet Connected (" + ETH.localIP().toString() + ")" : "Ethernet Unplugged";
+    wHtml += F("</span> &nbsp; Wi-Fi Radio: <strong>");
+    wHtml += wifiDisabledForEth ? "OFF (PoE Eco Shutdown)" : (WiFi.status() == WL_CONNECTED ? ("Connected: " + WiFi.SSID() + " (" + WiFi.localIP().toString() + ")") : "STA Ready / Standby");
+    wHtml += F("</strong></p>"
+               "<p style='font-size:12px;color:#94a3b8;'>Note: Scanning temporarily wakes the Wi-Fi STA radio even when PoE has disabled Wi-Fi, then restores RF shutdown automatically after scan completion.</p>"
+               "<button type='button' id='scan-btn' class='btn-scan' onclick='scanAPs()'>Scan for Wi-Fi Access Points</button>"
+               "<div id='ap-list' style='margin-top:10px;font-size:12px;color:#94a3b8;'></div></div>"
+               "<div class='card'><h2>Saved Wi-Fi Credentials</h2>"
+               "<form onsubmit='saveWifi(event)'>"
+               "<label>Wi-Fi Network SSID</label><input type='text' id='ssid' value='");
+    wHtml += wifi_ssid;
+    wHtml += F("' placeholder='Enter SSID or select from scan above'>"
+               "<label>Wi-Fi Password (WPA2 / WPA3)</label><input type='password' id='pass' value='");
+    wHtml += wifi_pass;
+    wHtml += F("' placeholder='Leave blank for open network'>"
+               "<label>Behavior When PoE Ethernet is Active</label><select id='keep_on'>"
+               "<option value='0'"); if (!wifi_keep_on_with_poe) wHtml += F(" selected"); wHtml += F(">Turn Wi-Fi OFF when PoE Ethernet is up (Coolest / Failover Ready)</option>"
+               "<option value='1'"); if (wifi_keep_on_with_poe) wHtml += F(" selected"); wHtml += F(">Keep Wi-Fi Connected alongside PoE Ethernet</option></select>"
+               "<button type='submit' class='btn-save'>Save Wi-Fi Configuration</button></form>"
+               "<button type='button' class='btn-del' onclick='forgetWifi()'>Forget Saved Wi-Fi Credentials</button>"
+               "<div id='wifi-msg' style='margin-top:10px;font-size:13px;color:#34d399;'></div></div>"
+               "<script>"
+               "async function scanAPs(){const b=document.getElementById('scan-btn'),l=document.getElementById('ap-list');b.disabled=true;b.textContent='Waking Wi-Fi & Scanning...';l.innerHTML='Scanning nearby 2.4GHz access points...';"
+               "try{await fetch('/api/wifi/scan?start=1');for(let i=0;i<20;i++){await new Promise(r=>setTimeout(r,500));const res=await fetch('/api/wifi/scan');const d=await res.json();"
+               "if(!d.scanning){const nets=d.networks||[];window._aps=nets;l.innerHTML=nets.length?nets.map((n,i)=>`<div class='ap-item' onclick='selectAp(${i})'><div><strong style='color:#f8fafc;'>${n.ssid||'(Hidden)'}</strong><div style='color:#94a3b8;font-size:11px;'>Ch ${n.channel} • ${n.secure?'WPA/WPA2':'Open'}</div></div><span class='badge'>${n.rssi} dBm</span></div>`).join(''):'No access points detected.';break;}}}catch(e){l.innerHTML='Scan failed: '+e.message;}finally{b.disabled=false;b.textContent='Scan for Wi-Fi Access Points';}}"
+               "function selectAp(i){if(window._aps&&window._aps[i])document.getElementById('ssid').value=window._aps[i].ssid;}"
+               "async function saveWifi(e){e.preventDefault();const f=new FormData();f.append('ssid',document.getElementById('ssid').value);f.append('pass',document.getElementById('pass').value);f.append('keep_on',document.getElementById('keep_on').value);"
+               "const r=await fetch('/api/wifi/save',{method:'POST',body:f});const d=await r.json();document.getElementById('wifi-msg').textContent=d.message||'Saved!';}"
+               "async function forgetWifi(){await fetch('/api/wifi/forget',{method:'POST'});document.getElementById('ssid').value='';document.getElementById('pass').value='';document.getElementById('wifi-msg').textContent='Wi-Fi credentials cleared.';}"
+               "</script></body></html>");
+    request->send(200, "text/html", wHtml);
+  });
+
+  // REST API: GET /api/wifi/status
+  server.on("/api/wifi/status", HTTP_GET, [](AsyncWebServerRequest *request) {
+    JSONVar obj;
+    obj["ethernetActive"] = isEthernetActive();
+    obj["wifiDisabledForEth"] = wifiDisabledForEth;
+    obj["wifiConnected"] = (WiFi.status() == WL_CONNECTED);
+    obj["connectedSsid"] = (WiFi.status() == WL_CONNECTED) ? WiFi.SSID() : "";
+    obj["wifiIp"] = (WiFi.status() == WL_CONNECTED) ? WiFi.localIP().toString() : "0.0.0.0";
+    obj["savedSsid"] = wifi_ssid;
+    obj["keepOnWithPoE"] = wifi_keep_on_with_poe;
+    request->send(200, "application/json", JSON.stringify(obj));
+  });
+
+  // REST API: GET /api/wifi/scan (Safely wakes STA mode via WiFi.mode(WIFI_STA) without esp_wifi_start/stop)
+  server.on("/api/wifi/scan", HTTP_GET, [](AsyncWebServerRequest *request) {
+    bool forceStart = request->hasParam("start") && request->getParam("start")->value() == "1";
+    int st = WiFi.scanComplete();
+    if (forceStart || st == WIFI_SCAN_FAILED) {
+      wifiScanInProgress = true;
+      wifiScanStartedAt = millis();
+      if (wifiDisabledForEth || WiFi.getMode() == WIFI_OFF) {
+        wifiWasOffBeforeScan = true;
+        WiFi.mode(WIFI_STA);
+        delay(80);
+      } else {
+        wifiWasOffBeforeScan = false;
+      }
+      WiFi.scanDelete();
+      WiFi.scanNetworks(true, true);
+      JSONVar resp;
+      resp["scanning"] = true;
+      resp["wifiWasOff"] = wifiWasOffBeforeScan;
+      resp["networks"] = JSON.parse("[]");
+      request->send(200, "application/json", JSON.stringify(resp));
+      return;
+    }
+    if (st == WIFI_SCAN_RUNNING) {
+      JSONVar resp;
+      resp["scanning"] = true;
+      resp["networks"] = JSON.parse("[]");
+      request->send(200, "application/json", JSON.stringify(resp));
+      return;
+    }
+    JSONVar arr = JSON.parse("[]");
+    for (int i = 0; i < st; ++i) {
+      String ssid = WiFi.SSID(i);
+      if (ssid.length() == 0) continue;
+      JSONVar ap;
+      ap["ssid"] = ssid;
+      ap["rssi"] = (int)WiFi.RSSI(i);
+      ap["channel"] = (int)WiFi.channel(i);
+      ap["secure"] = (WiFi.encryptionType(i) != WIFI_AUTH_OPEN);
+      arr[arr.length()] = ap;
+    }
+    WiFi.scanDelete();
+    if (wifiWasOffBeforeScan && isEthernetActive() && !wifi_keep_on_with_poe) {
+      WiFi.enableAP(false);
+      WiFi.disconnect(false);
+      WiFi.mode(WIFI_OFF);
+      wifiDisabledForEth = true;
+    }
+    bool wasOff = wifiWasOffBeforeScan;
+    wifiWasOffBeforeScan = false;
+    wifiScanInProgress = false;
+    JSONVar resp;
+    resp["scanning"] = false;
+    resp["wifiWasOff"] = wasOff;
+    resp["networks"] = arr;
+    request->send(200, "application/json", JSON.stringify(resp));
+  });
+
+  // REST API: POST /api/wifi/save
+  server.on("/api/wifi/save", HTTP_POST, [](AsyncWebServerRequest *request) {
+    if (request->hasParam("ssid", true)) wifi_ssid = request->getParam("ssid", true)->value();
+    if (request->hasParam("pass", true)) wifi_pass = request->getParam("pass", true)->value();
+    if (request->hasParam("keep_on", true)) wifi_keep_on_with_poe = (request->getParam("keep_on", true)->value() == "1");
+    preferences.begin("tally-arbiter", false);
+    preferences.putString("wifiSsid", wifi_ssid);
+    preferences.putString("wifiPass", wifi_pass);
+    preferences.putBool("wifiKeepOn", wifi_keep_on_with_poe);
+    preferences.end();
+    applyWifiConfig();
+    JSONVar res;
+    res["success"] = true;
+    res["ssid"] = wifi_ssid;
+    res["keepOnWithPoE"] = wifi_keep_on_with_poe;
+    res["message"] = (isEthernetActive() && !wifi_keep_on_with_poe)
+      ? "Credentials saved to NVS (Wi-Fi stays OFF while PoE active; ready for failover)."
+      : "Credentials saved and Wi-Fi connection initiated.";
+    request->send(200, "application/json", JSON.stringify(res));
+  });
+
+  // REST API: POST /api/wifi/forget
+  server.on("/api/wifi/forget", HTTP_POST, [](AsyncWebServerRequest *request) {
+    wifi_ssid = "";
+    wifi_pass = "";
+    preferences.begin("tally-arbiter", false);
+    preferences.putString("wifiSsid", "");
+    preferences.putString("wifiPass", "");
+    preferences.end();
+    WiFi.disconnect(true, true);
+    JSONVar res;
+    res["success"] = true;
+    request->send(200, "application/json", JSON.stringify(res));
+  });
+
+  // ==========================================
+  // rtpMIDI & Separate MTC Receiver Configuration & mDNS Discovery Page (/rtpmidi)
+  // ==========================================
+  server.on("/rtpmidi", HTTP_GET, [](AsyncWebServerRequest *request) {
+    String rHtml = F("<!DOCTYPE html><html><head><meta name='viewport' content='width=device-width,initial-scale=1'>"
+                     "<title>rtpMIDI &amp; MTC mDNS Setup - M5AtomS3R PoE</title><style>"
+                     "body{font-family:-apple-system,BlinkMacSystemFont,sans-serif;background:#0f172a;color:#f1f5f9;padding:16px;max-width:720px;margin:auto}"
+                     ".card{background:#1e293b;border:1px solid #334155;border-radius:12px;padding:20px;margin-bottom:16px}"
+                     "h1{font-size:20px;margin:0 0 6px 0;color:#38bdf8}h2{font-size:14px;color:#94a3b8;margin:0 0 12px 0;text-transform:uppercase}"
+                     "label{display:block;margin-top:10px;font-size:12px;font-weight:600;color:#94a3b8;text-transform:uppercase}"
+                     "input,select{width:100%;box-sizing:border-box;background:#0f172a;border:1px solid #475569;color:#f8fafc;padding:9px;border-radius:6px;margin-top:4px;font-size:13px}"
+                     "button{background:#0284c7;color:#fff;font-weight:600;padding:10px 14px;border:none;border-radius:6px;cursor:pointer;font-size:13px}"
+                     ".btn-scan{background:#7c3aed;width:100%}.btn-save{background:#2563eb;width:100%;margin-top:16px}"
+                     ".peer{background:#0f172a;border:1px solid #334155;border-radius:8px;padding:10px;margin-top:8px;display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap}"
+                     ".grid-2{display:grid;grid-template-columns:1fr 1fr;gap:12px}.nav{display:flex;gap:8px;margin-bottom:14px;flex-wrap:wrap}"
+                     ".nav a{background:#1e293b;border:1px solid #334155;color:#cbd5e1;padding:6px 12px;border-radius:6px;text-decoration:none;font-size:12px;font-weight:600}"
+                     ".badge{display:inline-block;padding:2px 8px;border-radius:9999px;font-size:11px;font-weight:700}"
+                     ".ok{background:#16a34a;color:#fff}.idle{background:#334155;color:#cbd5e1}"
+                     "</style></head><body>"
+                     "<div class='nav'><a href='/'>&larr; Dashboard</a><a href='/wifi'>Wi-Fi Config</a><a href='/rtpmidi' style='border-color:#a78bfa;color:#a78bfa;'>rtpMIDI &amp; MTC</a></div>"
+                     "<div class='card'><h1>mDNS AppleMIDI Discovery (<code>_apple-midi._udp</code>)</h1>"
+                     "<p style='font-size:12px;color:#94a3b8;'>Browse macOS Audio MIDI Setup, Windows rtpMIDI, or hardware MIDI endpoints on the LAN and assign separately to Tally Mode or MTC Timecode.</p>"
+                     "<button type='button' id='mdns-btn' class='btn-scan' onclick='discoverMidi()'>Discover _apple-midi._udp Endpoints</button>"
+                     "<div id='midi-peers' style='margin-top:10px;font-size:12px;color:#94a3b8;'></div></div>"
+                     "<form onsubmit='saveMidiCfg(event)'>"
+                     "<div class='card'><h2>1. rtpMIDI / MSC Mode Receiver &nbsp;<span class='badge ");
+    rHtml += rtpmidi_session_connected ? "ok'>Connected: " + rtpmidi_last_sender : "idle'>Listening";
+    rHtml += F("</span></h2>"
+               "<div class='grid-2'><div><label>mDNS Session Name</label><input type='text' id='rtp_sess' value='");
+    rHtml += rtpmidi_session_name;
+    rHtml += F("'></div><div><label>Broadcast _apple-midi._udp mDNS</label><select id='rtp_mdns'>"
+               "<option value='1'"); if (rtpmidi_mdns_enabled) rHtml += F(" selected"); rHtml += F(">Enabled</option>"
+               "<option value='0'"); if (!rtpmidi_mdns_enabled) rHtml += F(" selected"); rHtml += F(">Disabled</option></select></div></div>"
+               "<div class='grid-2'><div><label>Local Tally/MSC Port (Data = +1)</label><input type='number' id='rtp_port' value='");
+    rHtml += String(isMSCRTPMidi() ? msc_rtpmidi_port : rtpmidi_port);
+    rHtml += F("'></div><div><label>Remote Initiator Target Host</label><input type='text' id='rtp_peer_host' value='");
+    rHtml += rtpmidi_peer_host;
+    rHtml += F("' placeholder='Optional IP / Host'></div></div>"
+               "<label>Remote Target Control Port</label><input type='number' id='rtp_peer_port' value='");
+    rHtml += String(rtpmidi_peer_port);
+    rHtml += F("'></div>"
+               "<div class='card'><h2>2. Separate MTC Timecode Receiver &nbsp;<span class='badge ");
+    rHtml += mtc_session_connected ? "ok'>Connected: " + mtc_last_sender : "idle'>Independent Port";
+    rHtml += F("</span></h2><p style='font-size:12px;color:#cbd5e1;margin:0 0 8px 0;'>Live MTC: <strong style='color:#fbbf24;'>");
+    rHtml += mtc_timecode_str;
+    rHtml += F("</strong> (Active across ALL 14 operating modes on its own UDP port &amp; mDNS instance)</p>"
+               "<div class='grid-2'><div><label>Enable MTC Reader</label><select id='mtc_en'>"
+               "<option value='1'"); if (mtc_reader_enabled) rHtml += F(" selected"); rHtml += F(">Enabled</option>"
+               "<option value='0'"); if (!mtc_reader_enabled) rHtml += F(" selected"); rHtml += F(">Disabled</option></select></div>"
+               "<div><label>MTC mDNS Session Name</label><input type='text' id='mtc_sess' value='");
+    rHtml += mtc_session_name;
+    rHtml += F("'></div></div>"
+               "<div class='grid-2'><div><label>Local MTC Port (Default 5006, Data=5007)</label><input type='number' id='mtc_port' value='");
+    rHtml += String(mtc_rtpmidi_port);
+    rHtml += F("'></div><div><label>Broadcast MTC _apple-midi._udp mDNS</label><select id='mtc_mdns'>"
+               "<option value='1'"); if (mtc_mdns_enabled) rHtml += F(" selected"); rHtml += F(">Enabled</option>"
+               "<option value='0'"); if (!mtc_mdns_enabled) rHtml += F(" selected"); rHtml += F(">Disabled</option></select></div></div>"
+               "<div class='grid-2'><div><label>MTC Remote Peer Host</label><input type='text' id='mtc_peer_host' value='");
+    rHtml += mtc_peer_host;
+    rHtml += F("' placeholder='e.g. QLab / DAW IP'></div><div><label>MTC Remote Peer Control Port</label><input type='number' id='mtc_peer_port' value='");
+    rHtml += String(mtc_peer_port);
+    rHtml += F("'></div></div>"
+               "<button type='submit' class='btn-save'>Save &amp; Restart rtpMIDI / MTC Receivers</button>"
+               "<div id='midi-msg' style='margin-top:10px;font-size:13px;color:#34d399;'></div></div></form>"
+               "<script>"
+               "async function discoverMidi(){const l=document.getElementById('midi-peers');l.innerHTML='Querying _apple-midi._udp via mDNS...';"
+               "try{const r=await fetch('/api/rtpmidi/discover');const p=await r.json();"
+               "l.innerHTML=p.length?p.map(x=>`<div class='peer'><div><strong>${x.name||x.hostname}</strong><div style='color:#94a3b8;font-size:11px;'>${x.ip}:${x.port} (${x.hostname})</div></div>"
+               "<div style='display:flex;gap:6px;'><button type='button' onclick=\"assignPeer('tally','${x.ip}',${x.port})\">Set Mode + Invite</button>"
+               "<button type='button' style='background:#d97706;' onclick=\"assignPeer('mtc','${x.ip}',${x.port})\">Set MTC + Invite</button></div></div>`).join(''):'No _apple-midi._udp services found.';}catch(e){l.innerHTML=e.message;}}"
+               "async function assignPeer(role,ip,port){if(role==='tally'){document.getElementById('rtp_peer_host').value=ip;document.getElementById('rtp_peer_port').value=port;}else{document.getElementById('mtc_peer_host').value=ip;document.getElementById('mtc_peer_port').value=port;}"
+               "const f=new FormData();f.append('role',role);f.append('ip',ip);f.append('port',port);await fetch('/api/rtpmidi/invite',{method:'POST',body:f});document.getElementById('midi-msg').textContent='Invited '+ip+':'+port+' ('+role.toUpperCase()+')';}"
+               "async function saveMidiCfg(e){e.preventDefault();const f=new FormData();"
+               "f.append('rtp_sess',document.getElementById('rtp_sess').value);f.append('rtp_mdns',document.getElementById('rtp_mdns').value);"
+               "f.append('rtp_port',document.getElementById('rtp_port').value);f.append('rtp_peer_host',document.getElementById('rtp_peer_host').value);f.append('rtp_peer_port',document.getElementById('rtp_peer_port').value);"
+               "f.append('mtc_en',document.getElementById('mtc_en').value);f.append('mtc_sess',document.getElementById('mtc_sess').value);"
+               "f.append('mtc_mdns',document.getElementById('mtc_mdns').value);f.append('mtc_port',document.getElementById('mtc_port').value);"
+               "f.append('mtc_peer_host',document.getElementById('mtc_peer_host').value);f.append('mtc_peer_port',document.getElementById('mtc_peer_port').value);"
+               "await fetch('/api/rtpmidi/save',{method:'POST',body:f});document.getElementById('midi-msg').textContent='rtpMIDI & MTC settings saved and mDNS updated!';}"
+               "</script></body></html>");
+    request->send(200, "text/html", rHtml);
+  });
+
+  // REST API: GET /api/rtpmidi/discover (_apple-midi._udp mDNS browser)
+  server.on("/api/rtpmidi/discover", HTTP_GET, [](AsyncWebServerRequest *request) {
+    int n = MDNS.queryService("apple-midi", "udp");
+    JSONVar arr = JSON.parse("[]");
+    String myIp = getNetworkIPStr();
+    for (int i = 0; i < n; ++i) {
+      String ipStr = MDNS.address(i).toString();
+      uint16_t p = MDNS.port(i);
+      if (ipStr == myIp && (p == activeRtpMidiBoundPort || p == activeMtcBoundPort)) continue;
+      JSONVar item;
+      item["hostname"] = MDNS.hostname(i);
+      item["ip"] = ipStr;
+      item["port"] = (int)p;
+      #if defined(ESP_ARDUINO_VERSION_MAJOR) && (ESP_ARDUINO_VERSION_MAJOR >= 2)
+      String r = MDNS.hasTxt(i, "role") ? MDNS.txt(i, "role") : "";
+      item["name"] = MDNS.hostname(i) + (r.length() > 0 ? (" [" + r + "]") : "");
+      #else
+      item["name"] = MDNS.hostname(i);
+      #endif
+      arr[arr.length()] = item;
+    }
+    request->send(200, "application/json", JSON.stringify(arr));
+  });
+
+  // REST API: POST /api/rtpmidi/invite
+  server.on("/api/rtpmidi/invite", HTTP_POST, [](AsyncWebServerRequest *request) {
+    String role = request->hasParam("role", true) ? request->getParam("role", true)->value() : "tally";
+    String ipStr = request->hasParam("ip", true) ? request->getParam("ip", true)->value() : "";
+    int port = request->hasParam("port", true) ? request->getParam("port", true)->value().toInt() : 5004;
+    IPAddress targetIP;
+    if (ipStr.length() > 0 && (targetIP.fromString(ipStr) || WiFi.hostByName(ipStr.c_str(), targetIP))) {
+      if (role == "mtc") {
+        mtc_peer_host = ipStr;
+        mtc_peer_port = port;
+        preferences.begin("tally-arbiter", false);
+        preferences.putString("mtcPeerHost", mtc_peer_host);
+        preferences.putInt("mtcPeerPort", mtc_peer_port);
+        preferences.end();
+        startMidiReceivers();
+        String sess = mtc_session_name.length() > 0 ? mtc_session_name : (listenerDeviceName + "-MTC");
+        if (activeMtcBoundPort > 0) sendAppleMidiInvite(mtcCtrlUdp, targetIP, (uint16_t)port, 0x4D544331, sess);
+      } else {
+        rtpmidi_peer_host = ipStr;
+        rtpmidi_peer_port = port;
+        preferences.begin("tally-arbiter", false);
+        preferences.putString("rtpPeerHost", rtpmidi_peer_host);
+        preferences.putInt("rtpPeerPort", rtpmidi_peer_port);
+        preferences.end();
+        startMidiReceivers();
+        String sess = rtpmidi_session_name.length() > 0 ? rtpmidi_session_name : listenerDeviceName;
+        uint32_t ssrc = isMSCRTPMidi() ? 0x4D534331 : 0x41544F4D;
+        if (activeRtpMidiBoundPort > 0) sendAppleMidiInvite(rtpMidiCtrlUdp, targetIP, (uint16_t)port, ssrc, sess);
+      }
+    }
+    JSONVar res;
+    res["success"] = true;
+    res["role"] = role;
+    res["ip"] = ipStr;
+    res["port"] = port;
+    request->send(200, "application/json", JSON.stringify(res));
+  });
+
+  // REST API: POST /api/rtpmidi/save
+  server.on("/api/rtpmidi/save", HTTP_POST, [](AsyncWebServerRequest *request) {
+    if (request->hasParam("rtp_sess", true)) rtpmidi_session_name = request->getParam("rtp_sess", true)->value();
+    if (request->hasParam("rtp_mdns", true)) rtpmidi_mdns_enabled = (request->getParam("rtp_mdns", true)->value() == "1");
+    if (request->hasParam("rtp_port", true)) {
+      int p = request->getParam("rtp_port", true)->value().toInt();
+      if (p > 0) {
+        if (isMSCRTPMidi()) msc_rtpmidi_port = p;
+        else rtpmidi_port = p;
+      }
+    }
+    if (request->hasParam("rtp_peer_host", true)) rtpmidi_peer_host = request->getParam("rtp_peer_host", true)->value();
+    if (request->hasParam("rtp_peer_port", true)) rtpmidi_peer_port = request->getParam("rtp_peer_port", true)->value().toInt();
+    if (request->hasParam("mtc_en", true)) mtc_reader_enabled = (request->getParam("mtc_en", true)->value() == "1");
+    if (request->hasParam("mtc_sess", true)) mtc_session_name = request->getParam("mtc_sess", true)->value();
+    if (request->hasParam("mtc_mdns", true)) mtc_mdns_enabled = (request->getParam("mtc_mdns", true)->value() == "1");
+    if (request->hasParam("mtc_port", true)) {
+      int p = request->getParam("mtc_port", true)->value().toInt();
+      if (p > 0) mtc_rtpmidi_port = p;
+    }
+    if (request->hasParam("mtc_peer_host", true)) mtc_peer_host = request->getParam("mtc_peer_host", true)->value();
+    if (request->hasParam("mtc_peer_port", true)) mtc_peer_port = request->getParam("mtc_peer_port", true)->value().toInt();
+
+    preferences.begin("tally-arbiter", false);
+    preferences.putInt("midiPort", rtpmidi_port);
+    preferences.putInt("mscPort", msc_rtpmidi_port);
+    preferences.putString("rtpSess", rtpmidi_session_name);
+    preferences.putBool("rtpMdns", rtpmidi_mdns_enabled);
+    preferences.putString("rtpPeerHost", rtpmidi_peer_host);
+    preferences.putInt("rtpPeerPort", rtpmidi_peer_port);
+    preferences.putBool("mtcReader", mtc_reader_enabled);
+    preferences.putInt("mtcPort", mtc_rtpmidi_port);
+    preferences.putString("mtcSess", mtc_session_name);
+    preferences.putBool("mtcMdns", mtc_mdns_enabled);
+    preferences.putString("mtcPeerHost", mtc_peer_host);
+    preferences.putInt("mtcPeerPort", mtc_peer_port);
+    preferences.end();
+
+    JSONVar res;
+    res["success"] = true;
+    request->send(200, "application/json", JSON.stringify(res));
+    startMidiReceivers();
+    connectConfiguredMidiPeers();
+    tallyStateChanged = true;
+  });
+
   // HTML User Manual Endpoint (Requirement 8)
   server.on("/manual", HTTP_GET, [](AsyncWebServerRequest *request) {
     String mHtml = F("<!DOCTYPE html><html><head><meta name='viewport' content='width=device-width,initial-scale=1'>"
@@ -3286,12 +4022,12 @@ void setupWebServer() {
                      "<ol style='margin:0;padding-left:20px;font-size:14px;'>"
                      "<li><a href='#modes'>14 Supported Operating Modes & Software Setup</a></li>"
                      "<li><a href='#p2p'>Standalone P2P Heartbeat & Fault Alarm (0.25s)</a></li>"
-                     "<li><a href='#midi-msc'>rtpMIDI, MSC (RP-002) & Return Button Feedback</a></li>"
+                     "<li><a href='#midi-msc'>rtpMIDI, MSC (RP-002), mDNS Discovery &amp; Separate Receivers (/rtpmidi)</a></li>"
                      "<li><a href='#promptside'>Promptside Theatrical System (promptside.co)</a></li>"
-                     "<li><a href='#mtc'>MTC Timecode Reader over AppleMIDI</a></li>"
+                     "<li><a href='#mtc'>Separate MTC Timecode Reader over AppleMIDI (UDP 5006/5007)</a></li>"
                      "<li><a href='#env'>M5Stack AtomENV Grove Sensor & REST API</a></li>"
                      "<li><a href='#imu'>Accelerometer IMU Screen Auto-Orientation</a></li>"
-                     "<li><a href='#net'>PoE Ethernet Precedence & Static IP / DHCP</a></li>"
+                     "<li><a href='#net'>Wi-Fi Scanner (/wifi), PoE Precedence &amp; Static IP / DHCP</a></li>"
                      "</ol></div>"
                      "<h2 id='modes'>1. Operating Modes & Integration Details</h2>"
                      "<div class='card'>"
@@ -3300,9 +4036,9 @@ void setupWebServer() {
                      "<h3>2. Presenter with Tally Arbiter</h3>"
                      "<p>Connects to Tally Arbiter server. When the screen button is clicked, sends a TSL 3.1 <strong>Preview</strong> tally back (control byte 0x31) to alert the production switcher or TP without taking the camera live.</p>"
                      "<h3>3. Standalone TP (P2P Master)</h3>"
-                     "<p>Zero-configuration peer-to-peer master without requiring a Tally Arbiter server. Listens for calls from paired Presenter units and displays prominent cue alerts.</p>"
+                     "<p>Zero-configuration peer-to-peer master without requiring a Tally Arbiter server. Listens for calls from paired Presenter units and turns Green (PREVIEW) with prominent cue alert when Presenter cues.</p>"
                      "<h3>4. Standalone Presenter (P2P Slave)</h3>"
-                     "<p>Communicates directly with the TP unit via TSL 3.1 UDP. Exchanging 0.25s heartbeats. Clicking button triggers Preview cue on the TP screen.</p>"
+                     "<p>Communicates directly with the TP unit via TSL 3.1 UDP. Exchanges 0.25s heartbeats. Clicking button triggers Preview cue on the TP screen.</p>"
                      "<h3>5. ETC CueSystem Outstation</h3>"
                      "<p>Integrates with ETC Eos consoles and CueSystem playback controllers. Listens for ASCII UDP packets: <code>CS,&lt;channel&gt;,STANDBY</code> or <code>CUE:&lt;channel&gt;:STANDBY</code> (flashing red). Clicking the screen button acknowledges the cue (solid red) and transmits <code>CS,&lt;channel&gt;,ACK</code> back to the hub. <code>GO</code> turns solid green.</p>"
                      "<h3>6. AMWA NMOS IS-07 Event & Tally (SMPTE ST 2110)</h3>"
@@ -3312,7 +4048,7 @@ void setupWebServer() {
                      "<h3>8. MIDI Show Control (MSC RP-002 over rtpMIDI)</h3>"
                      "<p>Parses SysEx MSC commands: <code>01 GO</code> (green), <code>02 STOP</code> (red), <code>0B STANDBY+</code> (flashing red), <code>08 ALL_OFF</code>, and displays cue numbers (e.g. <code>CUE 42.1</code>) on screen.</p>"
                      "<h3>9. rtpMIDI / AppleMIDI Outstation</h3>"
-                     "<p>Connects natively to macOS Audio MIDI Setup, Windows rtpMIDI (Tobias Erichsen), QLab, Logic Pro, and Ableton Live on UDP port 5004. Supports Note On/Off, CC, or PC with priority: Red &gt; Flash Red &gt; Green &gt; Yellow &gt; Blue &gt; White.</p>"
+                     "<p>Connects natively to macOS Audio MIDI Setup, Windows rtpMIDI (Tobias Erichsen), QLab, Logic Pro, and Ableton Live on UDP port 5004/5005 with <code>_apple-midi._udp</code> mDNS discovery. Supports Note On/Off, CC, or PC with priority: Red &gt; Flash Red &gt; Green &gt; Yellow &gt; Blue &gt; White.</p>"
                      "<h3>10. OSC (Open Sound Control) Outstation</h3>"
                      "<p>Receives OSC commands on UDP port 8000 (e.g. <code>/cuelight/red</code>, <code>/green</code>, <code>/text</code>). Long messages scroll continuously across the screen.</p>"
                      "<h3>11. TSL UMD v3.1 Dedicated Listener</h3>"
@@ -3329,14 +4065,15 @@ void setupWebServer() {
                      "<p>In Standalone P2P modes (TP no TA & Presenter no TA), units exchange bidirectional ping packets every <strong>0.25 seconds (250ms)</strong>. If more than 4 consecutive heartbeats are missed (&gt; 1000ms), both units immediately enter fault alarm mode:</p>"
                      "<ul><li>Screen flashes bright yellow (<code>#FFFF00</code> / Black)</li><li>Status badge alerts <strong>DISCONNECTED</strong></li><li>Bottom line displays <code>&gt;&gt;&gt; PEER LOST - SEARCHING &lt;&lt;&lt;</code></li><li>Auto-recovers instantly upon receiving the next ping or pong packet.</li></ul>"
                      "</div>"
-                     "<h2 id='midi-msc'>3. MIDI Show Control & Return Button Feedback</h2>"
+                     "<h2 id='midi-msc'>3. MIDI Show Control, mDNS &amp; Separate Receivers (/rtpmidi)</h2>"
                      "<div class='card'>"
-                     "<p>In MIDI modes, the hardware screen button can transmit user-configured MIDI feedback back to the console or DAW:</p>"
-                     "<ul><li>Message types: <strong>Note Momentary, Note Toggle, CC Momentary, CC Toggle, Program Change</strong></li><li>Selectable MIDI Channel (1 - 16), Number (0 - 127), and Press / Release Velocity values.</li></ul>"
+                     "<p>Configure two independent AppleMIDI sessions on <a href='/rtpmidi'>/rtpmidi</a> and browse <code>_apple-midi._udp</code> hosts on the LAN:</p>"
+                     "<ul><li><strong>Mode Receiver (Default Ctrl 5004 / Data 5005):</strong> Dedicated to <code>RTP_MIDI</code> &amp; <code>MSC_RTP_MIDI</code> tally/cue triggers and Note/CC/PC button return feedback.</li>"
+                     "<li><strong>Separate MTC Receiver (Default Ctrl 5006 / Data 5007):</strong> Active globally across all 14 operating modes with its own SSRC (<code>MTC1</code>) and mDNS instance.</li></ul>"
                      "</div>"
                      "<h2 id='mtc'>4. MTC (MIDI Time Code) Reader</h2>"
                      "<div class='card'>"
-                     "<p>When enabled globally in the web configuration, the top header bar on Screen 0 transforms into a real-time SMPTE timecode readout (<code>HH:MM:SS:FF</code>). Parses incoming quarter-frame messages (status <code>0xF1</code>) and full-frame SysEx packets over AppleMIDI at 24, 25, 29.97 drop, and 30 fps.</p>"
+                     "<p>When enabled globally in the web configuration, the top header bar on Screen 0 transforms into a real-time SMPTE timecode readout (<code>HH:MM:SS:FF</code>). Parses incoming quarter-frame messages (status <code>0xF1</code>) and full-frame SysEx packets over its dedicated AppleMIDI receiver at 24, 25, 29.97 drop, and 30 fps.</p>"
                      "</div>"
                      "<h2 id='env'>5. M5Stack AtomENV Sensor Support</h2>"
                      "<div class='card'>"
@@ -3346,6 +4083,10 @@ void setupWebServer() {
                      "<h2 id='imu'>6. Screen Auto-Orientation (IMU)</h2>"
                      "<div class='card'>"
                      "<p>The onboard 6-axis IMU (BMI270) measures gravity. Display scanout orientation updates automatically so text is always right-side up regardless of whether the unit is mounted upright, inverted 180°, or rotated 90° sideways on a camera rig or stage cue stand.</p>"
+                     "</div>"
+                     "<h2 id='net'>7. Wi-Fi AP Scanner (/wifi) &amp; PoE Precedence</h2>"
+                     "<div class='card'>"
+                     "<p>Visit <a href='/wifi'>/wifi</a> to scan nearby 2.4 GHz access points even when PoE Ethernet has powered the Wi-Fi radio down—scanning temporarily wakes STA mode for <code>WiFi.scanNetworks()</code> and automatically returns Wi-Fi to <code>WIFI_OFF</code> unless Dual-Active mode is enabled.</p>"
                      "</div>"
                      "<p style='text-align:center;margin-top:30px;'><a href='/' style='background:#2563eb;color:#fff;padding:10px 20px;border-radius:6px;font-weight:600;'>Return to Web Dashboard</a></p>"
                      "</body></html>");
@@ -3724,7 +4465,7 @@ void setupWebServer() {
     preferences.putInt("vmixBtn", vmix_btn_action);
     preferences.end();
 
-    // 1. Send HTTP 200 response FIRST so browser connection finishes cleanly without reset
+    // 1. Send HTTP 200 response FIRST before any IP/mDNS/socket changes so browser never sees ERR_CONNECTION_RESET
     request->send(200, "text/html", "<html><body style='background:#0f172a;color:#f1f5f9;font-family:sans-serif;padding:30px;'>"
                                     "<h2>Configuration Saved!</h2>"
                                     "<p>Mode: <strong>" + operatingMode + "</strong></p>"
@@ -3732,51 +4473,9 @@ void setupWebServer() {
                                     "<p>Group: <strong>" + pairingGroup + "</strong></p>"
                                     "<a href='/' style='color:#38bdf8;text-decoration:none;font-weight:600;'>Return to Dashboard</a></body></html>");
 
-    // 2. Reapply IP, Timezone & Power Management configurations safely (no drop if unchanged)
-    applyNetworkIPConfig(false);
-    applyTimezoneConfig();
-    applyPowerManagementConfig();
-
-    // Configure TCP Server if required
-    if (operatingMode == "TSL_31" && tsl31_transport == "TCP") {
-      setupTSLTcpServer(tsl31_port);
-    } else if (operatingMode == "TSL_50" && tsl50_transport == "TCP") {
-      setupTSLTcpServer(tsl50_port);
-    } else if (tslTcpServer != nullptr) {
-      tslTcpServer->end();
-      delete tslTcpServer;
-      tslTcpServer = nullptr;
-    }
-
-    // Configure UDP Listener Port
-    if (networkConnected) {
-      uint16_t listenPort = getActiveListenPort();
-      udp.stop();
-      udpStarted = udp.begin(listenPort);
-
-      if (isNMOSIS07() && nmos_auto_discover) {
-        needNmosDiscovery = true;
-      }
-    }
-
-    // Re-register mDNS TXT records only if mDNS has already started
-    if (servicesStarted) {
-      MDNS.addServiceTxt("cuelx-tally", "udp", "role", getActiveRoleTag());
-      MDNS.addServiceTxt("cuelx-tally", "udp", "mode", operatingMode.c_str());
-      MDNS.addServiceTxt("cuelx-tally", "udp", "group", pairingGroup.c_str());
-      MDNS.addServiceTxt("cuelx-tally", "udp", "name", listenerDeviceName.c_str());
-    }
-
-    if (usesTallyArbiter()) {
-      connectToServer();
-    } else {
-      disconnectFromServer();
-    }
-
-    if (isVmix()) {
-      vmixReconnectRequested = true;
-    }
-
+    // 2. Defer IP/mDNS/NMOS/socket updates to Core 1 loop() (~150ms later) so TCP response flushes cleanly
+    savedConfigTimestampMs = millis();
+    needApplySavedConfig = true;
     tallyStateChanged = true;
   });
 
@@ -3903,6 +4602,18 @@ void setup() {
   if (preferences.isKey("vmixInput")) vmix_input = preferences.getInt("vmixInput", 1);
   if (preferences.getString("vmixLbl").length() > 0) vmix_label = preferences.getString("vmixLbl");
   if (preferences.isKey("vmixBtn")) vmix_btn_action = preferences.getInt("vmixBtn", 0);
+  if (preferences.getString("wifiSsid").length() > 0) wifi_ssid = preferences.getString("wifiSsid");
+  if (preferences.getString("wifiPass").length() > 0) wifi_pass = preferences.getString("wifiPass");
+  if (preferences.isKey("wifiKeepOn")) wifi_keep_on_with_poe = preferences.getBool("wifiKeepOn", false);
+  if (preferences.getString("rtpSess").length() > 0) rtpmidi_session_name = preferences.getString("rtpSess");
+  if (preferences.isKey("rtpMdns")) rtpmidi_mdns_enabled = preferences.getBool("rtpMdns", true);
+  if (preferences.getString("rtpPeerHost").length() > 0) rtpmidi_peer_host = preferences.getString("rtpPeerHost");
+  if (preferences.isKey("rtpPeerPort")) rtpmidi_peer_port = preferences.getInt("rtpPeerPort", 5004);
+  if (preferences.isKey("mtcPort")) mtc_rtpmidi_port = preferences.getInt("mtcPort", 5006);
+  if (preferences.getString("mtcSess").length() > 0) mtc_session_name = preferences.getString("mtcSess");
+  if (preferences.isKey("mtcMdns")) mtc_mdns_enabled = preferences.getBool("mtcMdns", true);
+  if (preferences.getString("mtcPeerHost").length() > 0) mtc_peer_host = preferences.getString("mtcPeerHost");
+  if (preferences.isKey("mtcPeerPort")) mtc_peer_port = preferences.getInt("mtcPeerPort", 5004);
   preferences.end();
 
   // Apply Timezone & Power Management Configuration
@@ -3915,7 +4626,7 @@ void setup() {
     logger("[AtomENV] Wire I2C initialized on Grove port (SDA: GPIO 2, SCL: GPIO 1)", "info");
   }
 
-  // Create unique listener name using MAC
+  // Create unique listener name & default AppleMIDI session names using MAC
   uint8_t mac[6];
   WiFi.macAddress(mac);
   char macSuffix[10];
@@ -3923,6 +4634,8 @@ void setup() {
   if (!listenerDeviceName.endsWith(macSuffix)) {
     listenerDeviceName += macSuffix;
   }
+  if (rtpmidi_session_name.length() == 0) rtpmidi_session_name = listenerDeviceName;
+  if (mtc_session_name.length() == 0) mtc_session_name = String("AtomS3R-MTC-") + String(macSuffix);
 
   // If TCP listener configured, start TCP server
   if (operatingMode == "TSL_31" && tsl31_transport == "TCP") {
@@ -3990,7 +4703,7 @@ void setup() {
   // 2. Explicitly initialize SPI and W5500 for AtomS3R + AtomPoE
   logger("[ETH] Initializing W5500 SPI (SCK:5, CS:6, MISO:7, MOSI:8)...", "info");
   SPI.begin(ETH_PHY_SPI_SCK, ETH_PHY_SPI_MISO, ETH_PHY_SPI_MOSI, ETH_PHY_CS);
-  applyNetworkIPConfig();
+  applyNetworkIPConfig(true);
   if (ETH.begin(ETH_PHY_TYPE, ETH_PHY_ADDR, ETH_PHY_CS, ETH_PHY_IRQ, ETH_PHY_RST, SPI)) {
     logger(String("[ETH] W5500 SPI Ethernet initialized. Waiting for PoE link / ") + (useDHCP ? "DHCP" : "Static IP") + "...", "info");
   } else {
@@ -4003,8 +4716,8 @@ void setup() {
   espConnect.listen([](Mycila::ESPConnect::State previous, Mycila::ESPConnect::State current) {
     logger(String("[Network] State: ") + String((int)previous) + " -> " + String((int)current), "info");
     if (current == Mycila::ESPConnect::State::NETWORK_CONNECTED) {
-      if (isEthernetActive()) {
-        checkEthernetWifiPrecedence();
+      if (isEthernetActive() && !wifi_keep_on_with_poe) {
+        ethPrecedenceCheckDue = true;
         return;
       }
       networkConnected = true;
@@ -4045,6 +4758,7 @@ void setup() {
   }
 
   // Initial Screen Render
+  last_user_or_tally_act = millis();
   renderScreen();
 
   // 6. Start Socket.IO background task pinned to Core 0 (PRO_CPU)
@@ -4070,7 +4784,7 @@ void loop() {
     startEspConnectFallback();
   }
 
-  if (espConnectStarted && !wifiDisabledForEth && !isEthernetActive()) {
+  if (espConnectStarted && !wifiDisabledForEth && (!isEthernetActive() || wifi_keep_on_with_poe)) {
     espConnect.loop();
   }
 
@@ -4087,6 +4801,48 @@ void loop() {
 
   if (networkConnected && servicesStarted) {
     ArduinoOTA.handle();
+  }
+
+  // Deferred /save side-effect application after HTTP 200 confirmation response has flushed
+  if (needApplySavedConfig && (millis() - savedConfigTimestampMs >= 150)) {
+    needApplySavedConfig = false;
+    applyNetworkIPConfig(false);
+    applyTimezoneConfig();
+    applyPowerManagementConfig();
+
+    if (operatingMode == "TSL_31" && tsl31_transport == "TCP") {
+      setupTSLTcpServer(tsl31_port);
+    } else if (operatingMode == "TSL_50" && tsl50_transport == "TCP") {
+      setupTSLTcpServer(tsl50_port);
+    } else if (tslTcpServer != nullptr) {
+      tslTcpServer->end();
+      delete tslTcpServer;
+      tslTcpServer = nullptr;
+    }
+
+    if (networkConnected) {
+      udp.stop();
+      udpStarted = udp.begin(getActiveListenPort());
+      startMidiReceivers();
+      connectConfiguredMidiPeers();
+      if (isNMOSIS07() && nmos_auto_discover) needNmosDiscovery = true;
+      if (isVmix()) vmixReconnectRequested = true;
+    }
+
+    if (servicesStarted) {
+      MDNS.addServiceTxt("cuelx-tally", "udp", "role", getActiveRoleTag());
+      MDNS.addServiceTxt("cuelx-tally", "udp", "mode", operatingMode.c_str());
+      MDNS.addServiceTxt("cuelx-tally", "udp", "group", pairingGroup.c_str());
+      MDNS.addServiceTxt("cuelx-tally", "udp", "name", listenerDeviceName.c_str());
+      registerAppleMidiMDNS();
+    }
+
+    if (usesTallyArbiter()) {
+      connectToServer();
+    } else {
+      disconnectFromServer();
+    }
+    tallyStateChanged = true;
   }
 
   // 0. Ethernet Precedence: Keep Wi-Fi powered down when PoE Ethernet is active
@@ -4109,7 +4865,10 @@ void loop() {
 
   // 0.5 Power & Thermal Management: Auto-dim display when idle in Standby / Off
   if (screen_dim_timeout_sec > 0) {
-    bool isLiveOnAir = (actualType == "\"program\"" || actualType == "\"preview\"" || cuesystem_ack_active || promptside_state == "go" || msc_state == "go" || midi_active_red || osccue_state == "go");
+    bool isLiveOnAir = (actualType == "\"program\"" || actualType == "\"preview\"" || (isTP() && presenterCueActive) ||
+                        cuesystem_ack_active || promptside_state == "go" || msc_state == "go" ||
+                        midi_active_red || osc_active_red || nmos_program_active || osccue_state == "go" ||
+                        (isVmix() && vmix_tally_val > 0));
     if (isLiveOnAir) {
       last_user_or_tally_act = millis();
       if (screen_dimmed) {
@@ -4122,8 +4881,10 @@ void loop() {
     }
   }
 
-  // 1. Process incoming packets with sub-millisecond latency (TSL 3.1 UDP, ETC, NMOS, rtpMIDI, OSC, Promptside, MSC)
+  // 1. Process incoming packets with sub-millisecond latency (TSL 3.1 UDP, ETC, NMOS, rtpMIDI, MTC, OSC, Promptside, MSC)
   processIncomingTSL();
+  processTallyMidiReceivers();
+  processMtcMidiReceivers();
 
   // 1.5 P2P Heartbeat & Peer Loss Fault Detection (Requirement 7)
   handleP2PHeartbeatCheck();
@@ -4277,6 +5038,16 @@ void loop() {
     } else {
       logger(String("[Button] Single Click: Toggle Cue CH1 (") + (isPresenter() ? "Presenter Preview" : "TP Program") + ")", "info");
       ch1state = !ch1state;
+      if (isP2PMode() && isTP()) {
+        if (taStateMutex != NULL && xSemaphoreTake(taStateMutex, pdMS_TO_TICKS(10)) == pdTRUE) {
+          actualType = ch1state ? "\"program\"" : "";
+          actualColor = ch1state ? "#FF0000" : "";
+          xSemaphoreGive(taStateMutex);
+        } else {
+          actualType = ch1state ? "\"program\"" : "";
+          actualColor = ch1state ? "#FF0000" : "";
+        }
+      }
       if (networkConnected) {
         sendtally(1, ch1state);
       }
@@ -4332,11 +5103,11 @@ void loop() {
     }
   }
 
-  // Periodic TP state refresh (every 2 seconds)
+  // Periodic TP P2P state refresh (every 2 seconds)
   static unsigned long lastTPBroadcast = 0;
   if (millis() - lastTPBroadcast >= 2000) {
     lastTPBroadcast = millis();
-    if (networkConnected && isTP()) {
+    if (networkConnected && isP2PMode() && isTP()) {
       sendtally(1, ch1state);
     }
   }
@@ -4657,12 +5428,28 @@ void socket_Messaging(String payload) {
 void processTallyData() {
   if (taStateMutex != NULL) xSemaphoreTake(taStateMutex, portMAX_DELAY);
   bool typeChanged = false;
+  bool hasProgram = false;
+  bool hasPreview = false;
+  String bestType = "";
+  String bestColor = "";
+  int bestPriority = -1;
+
   for (int i = 0; i < DeviceStates.length(); i++) {
     if (DeviceStates[i]["sources"].length() > 0) {
+      String busId = JSON.stringify(DeviceStates[i]["busId"]);
+      String bType = getBusTypeById(busId);
+      String bColor = getBusColorById(busId);
+      int bPriority = getBusPriorityById(busId);
+      if (bType == "\"program\"") hasProgram = true;
+      else if (bType == "\"preview\"") hasPreview = true;
+
+      if (!typeChanged || bType == "\"program\"" ||
+          (bestType != "\"program\"" && (bPriority > bestPriority || (bPriority == bestPriority && bType == "\"preview\"")))) {
+        bestType = bType;
+        bestColor = bColor;
+        bestPriority = bPriority;
+      }
       typeChanged = true;
-      actualType     = getBusTypeById(JSON.stringify(DeviceStates[i]["busId"]));
-      actualColor    = getBusColorById(JSON.stringify(DeviceStates[i]["busId"]));
-      actualPriority = getBusPriorityById(JSON.stringify(DeviceStates[i]["busId"]));
     }
   }
 
@@ -4670,7 +5457,18 @@ void processTallyData() {
     actualType = "";
     actualColor = "";
     actualPriority = 0;
+  } else {
+    actualType = bestType;
+    actualColor = bestColor;
+    actualPriority = bestPriority;
   }
+
+  // Keep local ch1state synced with Tally Arbiter server state
+  if (usesTallyArbiter()) {
+    if (isTP()) ch1state = hasProgram;
+    else if (isPresenter()) ch1state = hasPreview;
+  }
+
   if (taStateMutex != NULL) xSemaphoreGive(taStateMutex);
   evaluateMode();
 }

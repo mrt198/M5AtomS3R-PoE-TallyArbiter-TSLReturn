@@ -55,6 +55,13 @@ export default function App() {
     staticGW: '192.168.1.1',
     staticDNS: '8.8.8.8',
     wifiDisabledForEth: false,
+    wifiSsid: '',
+    wifiPass: '',
+    wifiKeepOnWithPoE: false,
+    rtpMidiSessionName: 'AtomS3R-Tally-A4B2',
+    rtpMidiMdnsEnabled: true,
+    rtpMidiPeerHost: '',
+    rtpMidiPeerPort: 5004,
     // Power & Thermal Management (Item 10)
     cpuFrequency: 80,
     screenDimTimeout: 60,
@@ -62,9 +69,14 @@ export default function App() {
     // Timezone & Clock (Item 1)
     timezone: 'Europe/London',
     customTZPosix: 'GMT0BST,M3.5.0/1,M10.5.0',
-    // MTC Reader (Item 4)
+    // MTC Reader (Item 4) & Dedicated AppleMIDI Receiver
     mtcReaderEnabled: false,
     mtcTimecode: '01:00:00:00',
+    mtcPort: 5006,
+    mtcSessionName: 'AtomS3R-MTC-A4B2',
+    mtcMdnsEnabled: true,
+    mtcPeerHost: '',
+    mtcPeerPort: 5004,
     // AtomENV Sensor (Item 9)
     envSensorEnabled: true,
     envTemperature: 22.4,

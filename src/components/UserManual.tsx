@@ -326,6 +326,23 @@ export function UserManual() {
                 </div>
               </div>
             </div>
+
+            <div className="bg-slate-800/60 border border-slate-700/60 rounded-lg p-4 space-y-2">
+              <h3 className="font-semibold text-white text-sm">Separate rtpMIDI Mode Receiver vs. MTC Receiver (<code>/rtpmidi</code>):</h3>
+              <p className="text-slate-300 text-xs">
+                The firmware runs two completely independent RFC 6295 AppleMIDI receivers managed on the dedicated <code>/rtpmidi</code> portal page, each with its own UDP control/data port pair and Bonjour (<code>_apple-midi._udp</code>) mDNS session:
+              </p>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 pt-1 text-xs">
+                <div className="bg-slate-900 p-2.5 rounded border border-slate-700 space-y-1">
+                  <span className="text-sky-400 font-bold block">Mode Receiver (Default UDP 5004 / 5005)</span>
+                  <span className="text-slate-400 block">Handles 6-color rtpMIDI tallies or MSC RP-002 cue commands, and routes return button MIDI packets over <code>rtpMidiDataUdp</code>.</span>
+                </div>
+                <div className="bg-slate-900 p-2.5 rounded border border-slate-700 space-y-1">
+                  <span className="text-amber-400 font-bold block">Separate MTC Receiver (Default UDP 5006 / 5007)</span>
+                  <span className="text-slate-400 block">Always-on across all 14 operating modes whenever <strong>MTC Reader</strong> is enabled, avoiding any UDP port collision with Tally Arbiter, OSC, or MSC.</span>
+                </div>
+              </div>
+            </div>
           </div>
         </div>
       )}
@@ -385,7 +402,7 @@ export function UserManual() {
               <h2 className="text-xl font-bold text-white">MTC (MIDI Time Code) Reader</h2>
             </div>
             <p className="text-slate-300 text-sm">
-              When the global <strong>MTC Reader</strong> option is enabled in Web configuration, the top header on Screen 0 transforms from an NTP clock into an ultra-precise, real-time SMPTE timecode readout.
+              When the global <strong>MTC Reader</strong> option is enabled in Web configuration (or on <code>/rtpmidi</code>), the top header on Screen 0 transforms from an NTP clock into an ultra-precise, real-time SMPTE timecode readout. Its dedicated AppleMIDI receiver runs on its own UDP control/data ports (default <code>5006</code>/<code>5007</code>) and registers a separate <code>_apple-midi._udp</code> mDNS session independent of the Tally/MSC mode receiver.
             </p>
 
             <div className="bg-slate-800/60 border border-slate-700/60 rounded-lg p-4 space-y-3">
@@ -550,9 +567,9 @@ Content-Type: application/json
             </div>
 
             <div className="bg-slate-800/60 border border-slate-700/60 rounded-lg p-4 space-y-2 text-xs text-slate-300">
-              <h4 className="font-semibold text-white">PoE vs Wi-Fi Precedence (No Dual-IP Collisions):</h4>
+              <h4 className="font-semibold text-white">PoE vs Wi-Fi Precedence &amp; On-Demand AP Scan (<code>/wifi</code>):</h4>
               <p>
-                When an active 802.3af PoE Ethernet cable is plugged into the AtomPoE base, the ESP32 automatically disconnects Wi-Fi and powers down the Wi-Fi radio (<code>WIFI_OFF</code>). This prevents IP conflicts, duplicate mDNS announcements, and routing loops. If Ethernet is unplugged, Wi-Fi automatically re-engages.
+                When an active 802.3af PoE Ethernet cable is plugged into the AtomPoE base, the ESP32 automatically disconnects Wi-Fi and switches the radio to <code>WIFI_OFF</code> (unless <em>Keep Wi-Fi Connected alongside PoE Ethernet</em> is enabled on <code>/wifi</code>). When you trigger an AP scan on <code>/wifi</code> while on PoE, the unit temporarily switches to <code>WIFI_STA</code> for the scan and returns cleanly to <code>WIFI_OFF</code> once finished, with zero impact on W5500 Ethernet traffic.
               </p>
             </div>
           </div>

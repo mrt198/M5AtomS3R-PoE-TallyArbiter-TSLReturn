@@ -46,6 +46,14 @@ export interface SimulatorState {
   staticGW: string;
   staticDNS: string;
   wifiDisabledForEth: boolean;
+  wifiSsid: string;
+  wifiPass: string;
+  wifiKeepOnWithPoE: boolean;
+  // AppleMIDI / rtpMIDI Discovery & Session Management (/rtpmidi)
+  rtpMidiSessionName: string;
+  rtpMidiMdnsEnabled: boolean;
+  rtpMidiPeerHost: string;
+  rtpMidiPeerPort: number;
   // Power & Thermal Management (Item 10)
   cpuFrequency: 80 | 160 | 240;
   screenDimTimeout: number; // 0 (Never), 30s, 60s, 180s
@@ -53,9 +61,14 @@ export interface SimulatorState {
   // Timezone & Clock Configuration (Item 1)
   timezone: string;
   customTZPosix: string;
-  // MTC (MIDI Time Code) Reader (Item 4)
+  // MTC (MIDI Time Code) Reader (Item 4) & Dedicated AppleMIDI Receiver
   mtcReaderEnabled: boolean;
   mtcTimecode: string;
+  mtcPort: number;
+  mtcSessionName: string;
+  mtcMdnsEnabled: boolean;
+  mtcPeerHost: string;
+  mtcPeerPort: number;
   // M5Stack AtomENV Sensor (Item 9)
   envSensorEnabled: boolean;
   envTemperature: number;
@@ -379,6 +392,9 @@ export const AtomSimulator: React.FC<AtomSimulatorProps> = ({
     }
 
     // 5. Standard TSL / Tally Arbiter / P2P / TSL 3.1 & 5.0 Listener Modes
+    if ((state.operatingMode === 'TP' || state.operatingMode === 'TP_P2P') && state.presenterCueActive && state.tallyState !== 'program') {
+      return { bg: 'bg-emerald-500', text: 'text-black', isDark: false, label: 'PREVIEW' };
+    }
     switch (state.tallyState) {
       case 'program':
         return { bg: 'bg-red-600', text: 'text-white', isDark: true, label: 'PROGRAM' };
@@ -470,6 +486,9 @@ export const AtomSimulator: React.FC<AtomSimulatorProps> = ({
           }
           const nextCue = !prev.isCueActive;
           onSendTslPacket(1, nextCue);
+          if (prev.operatingMode === 'TP_P2P') {
+            return { ...prev, isCueActive: nextCue, tallyState: nextCue ? 'program' : 'standby' };
+          }
           return { ...prev, isCueActive: nextCue };
         });
         setClickTimer(null);
@@ -841,14 +860,23 @@ export const AtomSimulator: React.FC<AtomSimulatorProps> = ({
                           <div>IP: <span className="font-bold">{displayedIP}</span> ({state.useDHCP ? 'DHCP' : 'Static'})</div>
                           <div>TZ: <span className="font-bold">{state.timezone}</span></div>
                           {state.mtcReaderEnabled && (
-                            <div className="text-amber-400 font-bold">MTC: {state.mtcTimecode || '00:00:00:00'} (rtpMIDI)</div>
+                            <div className="text-amber-400 font-bold">MTC: {state.mtcTimecode || '00:00:00:00'} (UDP {state.mtcPort})</div>
                           )}
                           {state.envSensorEnabled && (
                             <div className="text-emerald-400 font-bold">
                               ENV: {state.envTemperature.toFixed(1)}°C | {state.envHumidity.toFixed(0)}% | {state.envPressure.toFixed(0)}hPa
                             </div>
                           )}
-                          <div>Wi-Fi: <span className={state.ethernetCableConnected ? 'text-amber-400 font-bold' : 'text-emerald-400'}>{state.ethernetCableConnected ? 'Disabled (PoE Precedence)' : 'Active STA'}</span></div>
+                          <div>
+                            Wi-Fi:{' '}
+                            <span className={state.ethernetCableConnected && !state.wifiKeepOnWithPoE ? 'text-amber-400 font-bold' : 'text-emerald-400'}>
+                              {state.ethernetCableConnected && !state.wifiKeepOnWithPoE
+                                ? 'Disabled (PoE Precedence)'
+                                : state.wifiKeepOnWithPoE && state.ethernetCableConnected
+                                  ? 'Dual-Active STA'
+                                  : 'Active STA'}
+                            </span>
+                          </div>
                           <div>IMU Rot: <span className="font-bold">{state.imuRotation}° (Auto)</span></div>
 
                           {state.operatingMode === 'Promptside' ? (

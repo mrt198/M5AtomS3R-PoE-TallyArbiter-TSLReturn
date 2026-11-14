@@ -15,7 +15,13 @@ import {
   Music,
   Volume2,
   MessageSquare,
-  Zap
+  Zap,
+  Wifi,
+  WifiOff,
+  Lock,
+  Trash2,
+  RefreshCw,
+  Send
 } from 'lucide-react';
 import { SimulatorState } from './AtomSimulator';
 
@@ -33,7 +39,22 @@ interface DiscoveredPeer {
   mode: string;
 }
 
+interface DiscoveredWifiAp {
+  ssid: string;
+  rssi: number;
+  channel: number;
+  secure: boolean;
+}
+
+interface DiscoveredMidiEndpoint {
+  name: string;
+  host: string;
+  ip: string;
+  port: number;
+}
+
 export const WebPortalPreview: React.FC<WebPortalPreviewProps> = ({ state, setState }) => {
+  const [portalPage, setPortalPage] = useState<'dashboard' | 'wifi' | 'rtpmidi'>('dashboard');
   const [formMode, setFormMode] = useState(state.operatingMode);
   const [formDHCP, setFormDHCP] = useState(state.useDHCP);
   const [formStaticIP, setFormStaticIP] = useState(state.staticIP);
@@ -135,6 +156,28 @@ export const WebPortalPreview: React.FC<WebPortalPreviewProps> = ({ state, setSt
   const [savedSuccess, setSavedSuccess] = useState(false);
   const [isScanning, setIsScanning] = useState(false);
   const [discoveredPeers, setDiscoveredPeers] = useState<DiscoveredPeer[] | null>(null);
+
+  // /wifi page state
+  const [formWifiSsid, setFormWifiSsid] = useState(state.wifiSsid);
+  const [formWifiPass, setFormWifiPass] = useState(state.wifiPass);
+  const [formWifiKeepOnWithPoE, setFormWifiKeepOnWithPoE] = useState(state.wifiKeepOnWithPoE);
+  const [isScanningWifi, setIsScanningWifi] = useState(false);
+  const [wifiScanNote, setWifiScanNote] = useState<string | null>(null);
+  const [discoveredWifiAps, setDiscoveredWifiAps] = useState<DiscoveredWifiAp[] | null>(null);
+
+  // /rtpmidi page state
+  const [formRtpSessionName, setFormRtpSessionName] = useState(state.rtpMidiSessionName);
+  const [formRtpMdnsEnabled, setFormRtpMdnsEnabled] = useState(state.rtpMidiMdnsEnabled);
+  const [formRtpPeerHost, setFormRtpPeerHost] = useState(state.rtpMidiPeerHost);
+  const [formRtpPeerPort, setFormRtpPeerPort] = useState(state.rtpMidiPeerPort);
+  const [formMtcPort, setFormMtcPort] = useState(state.mtcPort);
+  const [formMtcSessionName, setFormMtcSessionName] = useState(state.mtcSessionName);
+  const [formMtcMdnsEnabled, setFormMtcMdnsEnabled] = useState(state.mtcMdnsEnabled);
+  const [formMtcPeerHost, setFormMtcPeerHost] = useState(state.mtcPeerHost);
+  const [formMtcPeerPort, setFormMtcPeerPort] = useState(state.mtcPeerPort);
+  const [isScanningMidi, setIsScanningMidi] = useState(false);
+  const [discoveredMidiPeers, setDiscoveredMidiPeers] = useState<DiscoveredMidiEndpoint[] | null>(null);
+  const [midiInviteFeedback, setMidiInviteFeedback] = useState<string | null>(null);
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
@@ -260,9 +303,104 @@ export const WebPortalPreview: React.FC<WebPortalPreviewProps> = ({ state, setSt
     setTimeout(() => setSavedSuccess(false), 2000);
   };
 
+  const handleScanWifi = () => {
+    setIsScanningWifi(true);
+    setDiscoveredWifiAps(null);
+    setWifiScanNote(
+      state.ethernetCableConnected && !state.wifiKeepOnWithPoE
+        ? 'Temporarily waking Wi-Fi STA for scan (PoE Ethernet traffic stays uninterrupted)...'
+        : 'Scanning 2.4 GHz wireless channels...'
+    );
+    setTimeout(() => {
+      setIsScanningWifi(false);
+      setWifiScanNote(
+        state.ethernetCableConnected && !state.wifiKeepOnWithPoE
+          ? 'Scan complete — Wi-Fi radio returned cleanly to WIFI_OFF (PoE Precedence).'
+          : 'Scan complete — select an access point below to pre-fill SSID.'
+      );
+      setDiscoveredWifiAps([
+        { ssid: 'Backstage-ShowNet', rssi: -52, channel: 6, secure: true },
+        { ssid: 'ROH-Production-WiFi', rssi: -61, channel: 1, secure: true },
+        { ssid: 'StageLeft-Control', rssi: -74, channel: 11, secure: true },
+        { ssid: 'Venue-Guest-Open', rssi: -83, channel: 11, secure: false }
+      ]);
+    }, 800);
+  };
+
+  const handleSaveWifi = (e: React.FormEvent) => {
+    e.preventDefault();
+    setState(prev => ({
+      ...prev,
+      wifiSsid: formWifiSsid,
+      wifiPass: formWifiPass,
+      wifiKeepOnWithPoE: formWifiKeepOnWithPoE
+    }));
+    setSavedSuccess(true);
+    setTimeout(() => setSavedSuccess(false), 2500);
+  };
+
+  const handleForgetWifi = () => {
+    setFormWifiSsid('');
+    setFormWifiPass('');
+    setState(prev => ({
+      ...prev,
+      wifiSsid: '',
+      wifiPass: ''
+    }));
+    setWifiScanNote('Stored Wi-Fi credentials cleared from NVS.');
+  };
+
+  const handleDiscoverMidiPeers = () => {
+    setIsScanningMidi(true);
+    setDiscoveredMidiPeers(null);
+    setTimeout(() => {
+      setIsScanningMidi(false);
+      setDiscoveredMidiPeers([
+        { name: 'QLab-FOH-MacBook', host: 'qlab-foh.local', ip: '192.168.1.40', port: 5004 },
+        { name: 'MainShow-MacStudio', host: 'show-studio.local', ip: '192.168.1.42', port: 5006 },
+        { name: 'Reaper-MTC-Master', host: 'reaper-mtc.local', ip: '192.168.1.55', port: 5004 }
+      ]);
+    }, 700);
+  };
+
+  const handleAssignMidiPeer = (target: 'mode' | 'mtc', ep: DiscoveredMidiEndpoint) => {
+    if (target === 'mode') {
+      setFormRtpPeerHost(ep.ip);
+      setFormRtpPeerPort(ep.port);
+      setMidiInviteFeedback(`Sent AppleMIDI INVITE (IN) from Mode RX (${formRtpSessionName}) -> ${ep.ip}:${ep.port}`);
+    } else {
+      setFormMtcPeerHost(ep.ip);
+      setFormMtcPeerPort(ep.port);
+      setMidiInviteFeedback(`Sent AppleMIDI INVITE (IN) from MTC RX (${formMtcSessionName}) -> ${ep.ip}:${ep.port}`);
+    }
+    setTimeout(() => setMidiInviteFeedback(null), 3500);
+  };
+
+  const handleSaveMidiConfig = (e: React.FormEvent) => {
+    e.preventDefault();
+    setState(prev => ({
+      ...prev,
+      rtpMidiPort: formRtpPort,
+      rtpMidiSessionName: formRtpSessionName,
+      rtpMidiMdnsEnabled: formRtpMdnsEnabled,
+      rtpMidiPeerHost: formRtpPeerHost,
+      rtpMidiPeerPort: formRtpPeerPort,
+      mtcReaderEnabled: formMtcReader,
+      mtcPort: formMtcPort,
+      mtcSessionName: formMtcSessionName,
+      mtcMdnsEnabled: formMtcMdnsEnabled,
+      mtcPeerHost: formMtcPeerHost,
+      mtcPeerPort: formMtcPeerPort
+    }));
+    setSavedSuccess(true);
+    setTimeout(() => setSavedSuccess(false), 2500);
+  };
+
   const currentIP = state.useDHCP 
     ? (state.networkMode === 'ETH' ? '192.168.1.185' : '192.168.1.92') 
     : state.staticIP;
+
+  const currentPath = portalPage === 'dashboard' ? '' : portalPage;
 
   return (
     <div className="space-y-6">
@@ -277,7 +415,7 @@ export const WebPortalPreview: React.FC<WebPortalPreviewProps> = ({ state, setSt
             </div>
             <div className="ml-4 flex items-center gap-2 px-3 py-1 bg-neutral-900 rounded-lg border border-neutral-800 text-xs font-mono text-neutral-300 w-64 sm:w-96">
               <Globe className="w-3.5 h-3.5 text-neutral-500" />
-              <span>http://{currentIP}/ (or AtomS3R-CueLX.local)</span>
+              <span className="truncate">http://{currentIP}/{currentPath} (or AtomS3R-CueLX.local)</span>
             </div>
           </div>
 
@@ -289,6 +427,377 @@ export const WebPortalPreview: React.FC<WebPortalPreviewProps> = ({ state, setSt
 
         {/* Embedded Portal Webpage Mockup */}
         <div className="p-6 max-w-2xl mx-auto space-y-6">
+          {/* Portal Top Navigation Bar matching firmware .nav */}
+          <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-neutral-800">
+            <div className="flex flex-wrap gap-2 text-xs font-semibold">
+              <button
+                type="button"
+                onClick={() => setPortalPage('dashboard')}
+                className={`px-3 py-1.5 rounded-lg transition-colors cursor-pointer ${
+                  portalPage === 'dashboard'
+                    ? 'bg-sky-600 text-white'
+                    : 'bg-neutral-800 text-neutral-300 hover:bg-neutral-700'
+                }`}
+              >
+                Dashboard (/)
+              </button>
+              <button
+                type="button"
+                onClick={() => setPortalPage('wifi')}
+                className={`px-3 py-1.5 rounded-lg flex items-center gap-1.5 transition-colors cursor-pointer ${
+                  portalPage === 'wifi'
+                    ? 'bg-sky-600 text-white'
+                    : 'bg-neutral-800 text-neutral-300 hover:bg-neutral-700'
+                }`}
+              >
+                <Wifi className="w-3.5 h-3.5" />
+                <span>Wi-Fi Config (/wifi)</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setPortalPage('rtpmidi')}
+                className={`px-3 py-1.5 rounded-lg flex items-center gap-1.5 transition-colors cursor-pointer ${
+                  portalPage === 'rtpmidi'
+                    ? 'bg-sky-600 text-white'
+                    : 'bg-neutral-800 text-neutral-300 hover:bg-neutral-700'
+                }`}
+              >
+                <Music className="w-3.5 h-3.5" />
+                <span>rtpMIDI &amp; MTC (/rtpmidi)</span>
+              </button>
+            </div>
+            <span className="text-[11px] font-mono text-neutral-400">
+              Non-Resetting Save
+            </span>
+          </div>
+
+          {portalPage === 'wifi' && (
+            <div className="space-y-6">
+              <div className="bg-neutral-800/80 border border-neutral-700/60 rounded-xl p-5 shadow-md space-y-4">
+                <div className="flex items-start justify-between">
+                  <div>
+                    <h2 className="text-base font-bold text-sky-400 flex items-center gap-2">
+                      <Wifi className="w-4 h-4" />
+                      <span>Wi-Fi Station &amp; Access Point Scanner (/wifi)</span>
+                    </h2>
+                    <p className="text-xs text-neutral-400 mt-0.5">
+                      Scan 2.4 GHz networks on demand or pre-configure backup Wi-Fi STA credentials without dropping PoE Ethernet.
+                    </p>
+                  </div>
+                  <span className={`px-2 py-0.5 rounded text-[10px] font-mono font-bold border ${
+                    state.ethernetCableConnected && !formWifiKeepOnWithPoE
+                      ? 'bg-amber-950 text-amber-300 border-amber-800'
+                      : 'bg-emerald-950 text-emerald-300 border-emerald-800'
+                  }`}>
+                    {state.ethernetCableConnected && !formWifiKeepOnWithPoE ? 'WIFI_OFF (PoE Active)' : 'STA Ready'}
+                  </span>
+                </div>
+
+                <div className="flex flex-wrap items-center justify-between gap-2 p-3 bg-neutral-900 rounded-lg border border-neutral-800 text-xs font-mono">
+                  <div>
+                    <span className="text-neutral-500">Saved SSID: </span>
+                    <strong className="text-white">{formWifiSsid || '(None — Captive Portal Fallback)'}</strong>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={handleScanWifi}
+                    disabled={isScanningWifi}
+                    className="px-3 py-1.5 bg-sky-600 hover:bg-sky-500 disabled:opacity-50 text-white rounded-lg text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <RefreshCw className={`w-3.5 h-3.5 ${isScanningWifi ? 'animate-spin' : ''}`} />
+                    <span>{isScanningWifi ? 'Scanning 2.4GHz...' : 'Scan Wi-Fi Networks'}</span>
+                  </button>
+                </div>
+
+                {wifiScanNote && (
+                  <div className="p-2.5 bg-sky-950/40 border border-sky-700/50 rounded-lg text-xs text-sky-200">
+                    {wifiScanNote}
+                  </div>
+                )}
+
+                {discoveredWifiAps && (
+                  <div className="space-y-1.5">
+                    {discoveredWifiAps.map((ap, i) => (
+                      <button
+                        key={i}
+                        type="button"
+                        onClick={() => setFormWifiSsid(ap.ssid)}
+                        className="w-full p-2.5 bg-neutral-900 hover:bg-neutral-850 border border-neutral-700/80 hover:border-sky-500/60 rounded-lg flex items-center justify-between text-left transition-colors cursor-pointer"
+                      >
+                        <div className="flex items-center gap-2 text-xs font-mono">
+                          {ap.secure ? <Lock className="w-3.5 h-3.5 text-amber-400" /> : <Wifi className="w-3.5 h-3.5 text-emerald-400" />}
+                          <span className="font-bold text-white">{ap.ssid}</span>
+                        </div>
+                        <span className="text-[11px] font-mono text-neutral-400">
+                          Ch {ap.channel} | {ap.rssi} dBm
+                        </span>
+                      </button>
+                    ))}
+                  </div>
+                )}
+
+                <form onSubmit={handleSaveWifi} className="space-y-3 pt-2 border-t border-neutral-700/60">
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div>
+                      <label className="block text-[11px] font-medium text-neutral-400 mb-1">Wi-Fi SSID</label>
+                      <input
+                        type="text"
+                        value={formWifiSsid}
+                        onChange={(e) => setFormWifiSsid(e.target.value)}
+                        placeholder="Backstage-ShowNet"
+                        className="w-full bg-neutral-950 border border-neutral-700 rounded-lg px-3 py-1.5 text-xs font-mono text-white"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[11px] font-medium text-neutral-400 mb-1">WPA2/WPA3 Passphrase</label>
+                      <input
+                        type="password"
+                        value={formWifiPass}
+                        onChange={(e) => setFormWifiPass(e.target.value)}
+                        placeholder="••••••••"
+                        className="w-full bg-neutral-950 border border-neutral-700 rounded-lg px-3 py-1.5 text-xs font-mono text-white"
+                      />
+                    </div>
+                  </div>
+
+                  <label className="flex items-center gap-2 text-xs text-neutral-200 p-2.5 bg-neutral-900 rounded-lg border border-neutral-800 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={formWifiKeepOnWithPoE}
+                      onChange={(e) => setFormWifiKeepOnWithPoE(e.target.checked)}
+                      className="rounded border-neutral-600"
+                    />
+                    <span>Keep Wi-Fi Connected alongside PoE Ethernet (increases enclosure warmth; default off for PoE thermal Eco mode)</span>
+                  </label>
+
+                  <div className="flex flex-wrap gap-2">
+                    <button
+                      type="submit"
+                      className="flex-1 py-2 px-4 bg-blue-600 hover:bg-blue-500 text-white font-semibold rounded-lg text-xs flex items-center justify-center gap-1.5 cursor-pointer"
+                    >
+                      <Save className="w-3.5 h-3.5" />
+                      <span>Save Wi-Fi Credentials</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleForgetWifi}
+                      className="py-2 px-3 bg-rose-950/80 hover:bg-rose-900 text-rose-200 border border-rose-700/60 font-semibold rounded-lg text-xs flex items-center gap-1.5 cursor-pointer"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                      <span>Forget Network</span>
+                    </button>
+                  </div>
+                </form>
+
+                {savedSuccess && (
+                  <div className="p-2.5 bg-emerald-950 border border-emerald-600/50 rounded-lg flex items-center gap-2 text-xs font-mono text-emerald-300">
+                    <CheckCircle2 className="w-4 h-4 text-emerald-400" />
+                    <span>Wi-Fi settings saved &amp; applied without dropping PoE Ethernet!</span>
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
+
+          {portalPage === 'rtpmidi' && (
+            <div className="space-y-6">
+              <div className="bg-neutral-800/80 border border-neutral-700/60 rounded-xl p-5 shadow-md space-y-4">
+                <div className="flex items-start justify-between">
+                  <div>
+                    <h2 className="text-base font-bold text-fuchsia-400 flex items-center gap-2">
+                      <Music className="w-4 h-4" />
+                      <span>AppleMIDI / rtpMIDI &amp; Dedicated MTC Receiver (/rtpmidi)</span>
+                    </h2>
+                    <p className="text-xs text-neutral-400 mt-0.5">
+                      Separate AppleMIDI receivers prevent port collisions when reading MTC globally while running Tally Arbiter, OSC, or MSC modes.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={handleDiscoverMidiPeers}
+                    disabled={isScanningMidi}
+                    className="px-3 py-1.5 bg-fuchsia-700 hover:bg-fuchsia-600 disabled:opacity-50 text-white rounded-lg text-xs font-semibold flex items-center gap-1.5 cursor-pointer shrink-0"
+                  >
+                    <Search className={`w-3.5 h-3.5 ${isScanningMidi ? 'animate-spin' : ''}`} />
+                    <span>{isScanningMidi ? 'Querying mDNS...' : 'Discover _apple-midi._udp'}</span>
+                  </button>
+                </div>
+
+                {midiInviteFeedback && (
+                  <div className="p-2.5 bg-fuchsia-950/60 border border-fuchsia-600/50 rounded-lg text-xs font-mono text-fuchsia-200 flex items-center gap-2">
+                    <Send className="w-3.5 h-3.5 text-fuchsia-400" />
+                    <span>{midiInviteFeedback}</span>
+                  </div>
+                )}
+
+                {discoveredMidiPeers && (
+                  <div className="space-y-2 p-3 bg-neutral-900 rounded-lg border border-neutral-700/70">
+                    <div className="text-[11px] font-mono text-neutral-400">Discovered macOS Audio MIDI / QLab / Reaper Hosts:</div>
+                    {discoveredMidiPeers.map((ep, idx) => (
+                      <div key={idx} className="p-2.5 bg-neutral-950 border border-neutral-800 rounded-lg flex flex-wrap items-center justify-between gap-2 text-xs font-mono">
+                        <div>
+                          <div className="font-bold text-white">{ep.name}</div>
+                          <div className="text-[11px] text-neutral-400">{ep.host} ({ep.ip}:{ep.port})</div>
+                        </div>
+                        <div className="flex gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => handleAssignMidiPeer('mode', ep)}
+                            className="px-2.5 py-1 bg-sky-700 hover:bg-sky-600 text-white rounded text-[11px] font-semibold cursor-pointer"
+                          >
+                            Invite Mode RX
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleAssignMidiPeer('mtc', ep)}
+                            className="px-2.5 py-1 bg-amber-700 hover:bg-amber-600 text-white rounded text-[11px] font-semibold cursor-pointer"
+                          >
+                            Invite MTC RX
+                          </button>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+
+                <form onSubmit={handleSaveMidiConfig} className="space-y-4">
+                  <div className="p-4 bg-neutral-900/90 rounded-xl border border-neutral-700/80 space-y-3">
+                    <h3 className="text-xs font-bold text-sky-300 uppercase tracking-wider">
+                      1. Tally / MSC Mode AppleMIDI Receiver
+                    </h3>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                      <div>
+                        <label className="block text-[11px] font-medium text-neutral-400 mb-1">Bonjour Session Name</label>
+                        <input
+                          type="text"
+                          value={formRtpSessionName}
+                          onChange={(e) => setFormRtpSessionName(e.target.value)}
+                          className="w-full bg-neutral-950 border border-neutral-700 rounded-lg px-3 py-1.5 text-xs font-mono text-white"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-[11px] font-medium text-neutral-400 mb-1">Control / Data UDP Port (Default 5004)</label>
+                        <input
+                          type="number"
+                          value={formRtpPort}
+                          onChange={(e) => setFormRtpPort(parseInt(e.target.value) || 5004)}
+                          className="w-full bg-neutral-950 border border-neutral-700 rounded-lg px-3 py-1.5 text-xs font-mono text-white"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-[11px] font-medium text-neutral-400 mb-1">Peer Host / IP (Optional Invite)</label>
+                        <input
+                          type="text"
+                          value={formRtpPeerHost}
+                          onChange={(e) => setFormRtpPeerHost(e.target.value)}
+                          placeholder="e.g. 192.168.1.40"
+                          className="w-full bg-neutral-950 border border-neutral-700 rounded-lg px-3 py-1.5 text-xs font-mono text-white"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-[11px] font-medium text-neutral-400 mb-1">Peer Control Port</label>
+                        <input
+                          type="number"
+                          value={formRtpPeerPort}
+                          onChange={(e) => setFormRtpPeerPort(parseInt(e.target.value) || 5004)}
+                          className="w-full bg-neutral-950 border border-neutral-700 rounded-lg px-3 py-1.5 text-xs font-mono text-white"
+                        />
+                      </div>
+                    </div>
+                    <label className="flex items-center gap-2 text-xs text-neutral-300 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={formRtpMdnsEnabled}
+                        onChange={(e) => setFormRtpMdnsEnabled(e.target.checked)}
+                      />
+                      <span>Advertise Mode Receiver via Bonjour / mDNS (<code>_apple-midi._udp</code>)</span>
+                    </label>
+                  </div>
+
+                  <div className="p-4 bg-neutral-900/90 rounded-xl border border-amber-700/40 space-y-3">
+                    <div className="flex items-center justify-between">
+                      <h3 className="text-xs font-bold text-amber-300 uppercase tracking-wider">
+                        2. Separate Global MTC Timecode AppleMIDI Receiver
+                      </h3>
+                      <label className="flex items-center gap-1.5 text-xs text-amber-200 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={formMtcReader}
+                          onChange={(e) => setFormMtcReader(e.target.checked)}
+                        />
+                        <span>Enable Global MTC</span>
+                      </label>
+                    </div>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                      <div>
+                        <label className="block text-[11px] font-medium text-neutral-400 mb-1">MTC Session Name</label>
+                        <input
+                          type="text"
+                          value={formMtcSessionName}
+                          onChange={(e) => setFormMtcSessionName(e.target.value)}
+                          className="w-full bg-neutral-950 border border-neutral-700 rounded-lg px-3 py-1.5 text-xs font-mono text-white"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-[11px] font-medium text-neutral-400 mb-1">MTC Control UDP Port (Default 5006)</label>
+                        <input
+                          type="number"
+                          value={formMtcPort}
+                          onChange={(e) => setFormMtcPort(parseInt(e.target.value) || 5006)}
+                          className="w-full bg-neutral-950 border border-neutral-700 rounded-lg px-3 py-1.5 text-xs font-mono text-white"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-[11px] font-medium text-neutral-400 mb-1">MTC Peer Host / IP (Optional Invite)</label>
+                        <input
+                          type="text"
+                          value={formMtcPeerHost}
+                          onChange={(e) => setFormMtcPeerHost(e.target.value)}
+                          placeholder="e.g. 192.168.1.42"
+                          className="w-full bg-neutral-950 border border-neutral-700 rounded-lg px-3 py-1.5 text-xs font-mono text-white"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-[11px] font-medium text-neutral-400 mb-1">MTC Peer Control Port</label>
+                        <input
+                          type="number"
+                          value={formMtcPeerPort}
+                          onChange={(e) => setFormMtcPeerPort(parseInt(e.target.value) || 5004)}
+                          className="w-full bg-neutral-950 border border-neutral-700 rounded-lg px-3 py-1.5 text-xs font-mono text-white"
+                        />
+                      </div>
+                    </div>
+                    <label className="flex items-center gap-2 text-xs text-neutral-300 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={formMtcMdnsEnabled}
+                        onChange={(e) => setFormMtcMdnsEnabled(e.target.checked)}
+                      />
+                      <span>Advertise Separate MTC Session via Bonjour / mDNS (<code>_apple-midi._udp</code>)</span>
+                    </label>
+                  </div>
+
+                  <button
+                    type="submit"
+                    className="w-full py-2.5 px-4 bg-fuchsia-600 hover:bg-fuchsia-500 text-white font-semibold rounded-lg text-sm flex items-center justify-center gap-2 cursor-pointer"
+                  >
+                    <Save className="w-4 h-4" />
+                    <span>Save rtpMIDI &amp; MTC Receivers</span>
+                  </button>
+
+                  {savedSuccess && (
+                    <div className="p-2.5 bg-emerald-950 border border-emerald-600/50 rounded-lg flex items-center gap-2 text-xs font-mono text-emerald-300">
+                      <CheckCircle2 className="w-4 h-4 text-emerald-400" />
+                      <span>AppleMIDI receivers &amp; mDNS sessions updated cleanly!</span>
+                    </div>
+                  )}
+                </form>
+              </div>
+            </div>
+          )}
+
+          {portalPage === 'dashboard' && (
+          <>
           {/* Status Card */}
           <div className="bg-neutral-800/80 border border-neutral-700/60 rounded-xl p-5 shadow-md">
             <div className="flex items-start justify-between">
@@ -338,7 +847,7 @@ export const WebPortalPreview: React.FC<WebPortalPreviewProps> = ({ state, setSt
 
             <div className="mt-3 flex flex-wrap items-center justify-between text-xs text-neutral-400 pt-2 border-t border-neutral-700/50 gap-2">
               <span>PoE Thermal: <strong className={formCpuFreq === 80 ? 'text-emerald-400' : formCpuFreq === 160 ? 'text-amber-400' : 'text-red-400'}>{formCpuFreq} MHz ({formCpuFreq === 80 ? 'Eco ~35°C' : formCpuFreq === 160 ? 'Balanced ~45°C' : 'Max ~58°C'})</strong></span>
-              <span>Radios: <strong className="text-cyan-400">{state.wifiDisabledForEth ? 'OFF (PoE Precedence)' : 'Active'}</strong></span>
+              <span>Radios: <strong className="text-cyan-400">{state.wifiDisabledForEth && !state.wifiKeepOnWithPoE ? 'OFF (PoE Precedence)' : state.wifiKeepOnWithPoE && state.ethernetCableConnected ? 'Dual-Active STA' : 'Active'}</strong></span>
               <span>Screen: <strong className="text-neutral-200">{state.isScreenDimmed ? 'Auto-Dimmed (10%)' : 'Active'}</strong></span>
             </div>
           </div>
@@ -1597,6 +2106,8 @@ export const WebPortalPreview: React.FC<WebPortalPreviewProps> = ({ state, setSt
                 </div>
               )}
             </div>
+          )}
+          </>
           )}
         </div>
       </div>

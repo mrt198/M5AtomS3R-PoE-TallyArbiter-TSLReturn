@@ -434,6 +434,21 @@ mbedtls_md5_finish(&_ctx, (unsigned char *)_buf);`}
               <div>✓ Isolated all <code className="text-cyan-300 font-mono">socket.*</code> calls inside Core 0 <code className="text-cyan-300 font-mono">socketTask</code>, protected Tally Arbiter state with <code className="text-cyan-300 font-mono">taStateMutex</code>, and routed all UI/I2C rendering onto Core 1 <code className="text-cyan-300 font-mono">loop()</code>.</div>
             </div>
           </div>
+
+          <div className="p-4 bg-neutral-950 rounded-xl border border-neutral-800 space-y-2 md:col-span-2">
+            <span className="text-emerald-400 font-bold block flex items-center justify-between">
+              <span>6. Ethernet Boot Grace Window, Captive Portal Timeout &amp; Non-Resetting Web <code>/save</code></span>
+              <span className="text-[10px] px-1.5 py-0.5 rounded bg-emerald-950 text-emerald-300 border border-emerald-800">Fixed</span>
+            </span>
+            <p className="text-neutral-300 font-sans text-xs leading-relaxed">
+              <strong>Cause:</strong> Reconfiguring IP, mDNS, or UDP/TCP sockets synchronously inside an <code className="text-neutral-200 font-mono">AsyncTCP</code> HTTP POST callback blocks the networking task or closes sockets mid-response, appearing as a dropped connection or reboot in the browser.
+            </p>
+            <div className="p-2.5 bg-neutral-900 rounded border border-neutral-800 text-[11px] text-emerald-300 space-y-1">
+              <div>✓ <code className="text-cyan-300 font-mono">/save</code> now flushes the HTTP 200 HTML response first and sets <code className="text-cyan-300 font-mono">needApplySavedConfig = true</code>, deferring IP/mDNS/AppleMIDI/socket reconfiguration by 150ms onto Core 1 <code className="text-cyan-300 font-mono">loop()</code>.</div>
+              <div>✓ Combines the 7-second W5500 DHCP boot grace window with <code className="text-cyan-300 font-mono">espConnect.setAutoRestart(false)</code> and <code className="text-cyan-300 font-mono">ArduinoOTA.setMdnsEnabled(false)</code> so captive portal timeouts never force spurious resets.</div>
+              <div>✓ Keeps <code className="text-cyan-300 font-mono">SocketIOclient</code> and vMix TCP <code className="text-cyan-300 font-mono">8099</code> pinned on Core 0 under <code className="text-cyan-300 font-mono">taStateMutex</code> while using LwIP-safe <code className="text-cyan-300 font-mono">WiFi.mode(WIFI_OFF)</code>/<code className="text-cyan-300 font-mono">WiFi.mode(WIFI_STA)</code> for PoE precedence and <code className="text-cyan-300 font-mono">/wifi</code> scans.</div>
+            </div>
+          </div>
         </div>
       </div>
     </div>

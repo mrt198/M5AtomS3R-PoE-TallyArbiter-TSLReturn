@@ -404,15 +404,15 @@ setCpuFrequencyMhz(240); // 240 MHz core clock (~120mA baseline)
 // 1. Clock Tuning: 80 MHz CPU (Eco Mode) preserves 80 MHz APB bus for 100% W5500 SPI line rate
 setCpuFrequencyMhz(80); // Cuts CPU dynamic power by ~60% (~50mA saved)
 
-// 2. Complete RF Radio Shutdown on PoE:
-WiFi.mode(WIFI_OFF); esp_wifi_stop(); btStop(); esp_bt_controller_disable(); // Saves ~100mA
+// 2. Complete RF Radio Shutdown on PoE (LwIP-safe, no esp_wifi_stop):
+WiFi.enableAP(false); WiFi.disconnect(false); WiFi.mode(WIFI_OFF); btStop(); esp_bt_controller_disable(); // Saves ~100mA
 
 // 3. FreeRTOS IDLE yield: loop yields 2ms when idle so Xtensa executes 'waiti' instruction
 vTaskDelay(pdMS_TO_TICKS(2)); // Halts CPU execution pipeline between packet bursts
 
 // 4. Intelligent Auto-Dimming: dims backlight to 10% after 60s idle in Standby, wakes instantly on live cue
 M5.Display.setBrightness(25); // Drops board draw to ~0.45W and temp to ~35°C (Cool)`,
-    explanation: 'The AtomPoE base houses a 48V-to-5V step-down buck converter in a sealed 24x24mm plastic housing. Because W5500 interrupt (ETH_PHY_IRQ) is hardwired to -1, standard light sleep would gate APB and drop packets. By reducing CPU to 80 MHz (leaving APB at 80 MHz for 100% SPI speed), stopping Wi-Fi/BT radios, yielding 2ms for FreeRTOS waiti pipeline halting, and auto-dimming the screen during idle standby, board power drops from ~1.8W to ~0.45W and operating temperature drops by over 20°C with zero packet latency penalty.'
+    explanation: 'The AtomPoE base houses a 48V-to-5V step-down buck converter in a sealed 24x24mm plastic housing. Because W5500 interrupt (ETH_PHY_IRQ) is hardwired to -1, standard light sleep would gate APB and drop packets. By reducing CPU to 80 MHz (leaving APB at 80 MHz for 100% SPI speed), safely stopping Wi-Fi/BT radios, yielding 2ms for FreeRTOS waiti pipeline halting, and auto-dimming the screen during idle standby, board power drops from ~1.8W to ~0.45W and operating temperature drops by over 20°C with zero packet latency penalty.'
   },
   {
     category: 'vMix Live Production Tally (TCP API Port 8099)',
@@ -425,6 +425,26 @@ if (vmixClient.connect(ip, vmix_port, 1500)) {
 // Parses pushed "TALLY OK <digits>" state string for configured vmix_input:
 char sc = states.charAt(vmix_input - 1); // '1'=Program (Red), '2'=Preview (Green), '0'=Off`,
     explanation: 'Connects directly to vMix software on TCP port 8099 with zero polling overhead via SUBSCRIBE TALLY, plus optional screen button triggers for FUNCTION PreviewInput or ActiveInput—isolated on Core 0 so offline timeouts never block Core 1.'
+  },
+  {
+    category: 'Wi-Fi AP Scanner (/wifi), rtpMIDI mDNS & Separate MTC Receiver (/rtpmidi)',
+    original: `// Legacy: Single monolithic RTP-MIDI UDP socket & manual-only Wi-Fi credentials`,
+    adapted: `// AtomS3R: Dedicated /wifi STA Scanner & Dual AppleMIDI (_apple-midi._udp) Receivers
+// /wifi: temporarily enters WIFI_STA for async WiFi.scanNetworks(), then returns to WIFI_OFF on PoE
+// /rtpmidi: registers 2 independent Bonjour sessions + dual UDP control/data ports:
+//   - rtpMidiCtrlUdp / rtpMidiDataUdp (Default 5004/5005) for 6-color Tally & MSC RP-002
+//   - mtcCtrlUdp / mtcDataUdp         (Default 5006/5007) for Global SMPTE MTC across all 14 modes
+// Also supports RFC 6295 INVITE/OK/BY/CK AppleMIDI handshake & return MIDI transmission`,
+    explanation: 'Adds interactive 2.4 GHz Wi-Fi AP scanning and dual-radio opt-in on /wifi without sacrificing LwIP W5500 safety, alongside a full AppleMIDI / Bonjour manager on /rtpmidi with separate Mode and Global MTC UDP sockets.'
+  },
+  {
+    category: 'Non-Resetting /save, TP P2P Preview & 6-State Protocol Arbitration',
+    original: `// Legacy: Synchronous socket/IP rebuild inside HTTP POST & basic TA string matching`,
+    adapted: `// AtomS3R: Deferred Config Apply + Presenter Cue Preview on TP/TP_P2P
+// /save sends HTTP 200 immediately and flags needApplySavedConfig = true (150ms defer on Core 1)
+// renderScreen() shows Green PREVIEW on TP / TP_P2P whenever presenterCueActive is latched
+// processTallyData() prioritizes Program > Preview > Aux > Standby while keeping ch1state synced`,
+    explanation: 'Preserves M5AtomS3R M5.Display/M5Canvas rendering and LwIP-safe WiFi.mode(WIFI_OFF) while eliminating browser save drops and bringing TP/TP_P2P Presenter cue feedback into full parity.'
   }
 ];
 
