@@ -79,15 +79,16 @@ Adapted and expanded from the M5StickC/StickC-Plus Tally Arbiter listener firmwa
 
 ---
 
-## 🎛️ 14 Operating Modes & Cue Routing
+## 🎛️ 15 Operating Modes & Cue Routing
 
 | Operating Mode | Network Protocol / Port | Screen Button Action | Display Behavior |
 | :--- | :--- | :--- | :--- |
-| **`TP`** | Tally Arbiter (Socket.IO) | Toggles Program return cue (`0x32`) | Program Red, Preview Green (`>>> PRESENTER CUE! <<<`), Aux Amber |
-| **`Presenter`** | Tally Arbiter (Socket.IO) | Toggles Preview return cue (`0x31`) | Program Red, Preview Green, Aux Amber |
+| **`TP`** | Tally Arbiter (Socket.IO) | Toggles Program return cue (`0x32`) | Program Red, Preview Green (`>>> PRESENTER CUE! <<<`), Aux Amber, scrolling TA chat |
+| **`Presenter`** | Tally Arbiter (Socket.IO) | Toggles Preview return cue (`0x31`) | Program Red, Preview Green, Aux Amber, scrolling TA chat below channel name |
 | **`TP_P2P`** | Standalone P2P (UDP `8910`) | Toggles Program (`0x32`) to Presenter | Red Program / Green Preview + `>>> PRESENTER CUE! <<<` when cued |
 | **`Presenter_P2P`** | Standalone P2P (UDP `8910`) | Toggles Green Preview (`0x31`) locally & to TP | Immediately lights **GREEN (`PREVIEW`)** on click; Red (`PROGRAM`) overrides if TP is live |
 | **`vMix`** | vMix TCP API (`8099`) | Screen switch, `PreviewInput`, or `ActiveInput` | `SUBSCRIBE TALLY` Program Red (`1`), Preview Green (`2`), Standby (`0`) |
+| **`SACN`** | ANSI E1.31 DMX (UDP `5568`) + Art-Net Discovery | Toggles Screen 0 / Screen 1 Diagnostics | Universe multicast `239.255.Hi.Lo`; Art-Net `ArtPoll` + E1.31 discovery (`239.255.250.214`); 6 DMX colors (`Red > Green > Yellow > Blue > Purple > Orange`) |
 | **`TSL_31`** | TSL 3.1 UMD (UDP/TCP `8910`) | Screen / return | Centered source name & tally state |
 | **`TSL_50`** | TSL 5.0 Binary (UDP/TCP `8900`) | Screen / return | Filtered by Screen & Index with centered name |
 | **`OSC_CueLight`** | RSMCK iOS OSC (UDP `53000`) | Sends `/cuelight/state/[station]/ack` | Flashing Red Standby ACK, Solid Red, Green GO, top banner |
@@ -105,7 +106,7 @@ Adapted and expanded from the M5StickC/StickC-Plus Tally Arbiter listener firmwa
 The firmware runs two completely independent RFC 6295 AppleMIDI receivers so SMPTE MTC timecode never collides with Tally, OSC, Promptside, or MSC traffic:
 
 1. **Mode Receiver (`rtpMidiCtrlUdp` / `rtpMidiDataUdp`, default UDP `5004` / `5005`):** Handles 6-color `RTP_MIDI` tallies, `MSC_RTP_MIDI` cues, and outgoing MIDI button return feedback wrapped in RFC 6295 RTP-MIDI packets.
-2. **Separate Global MTC Receiver (`mtcCtrlUdp` / `mtcDataUdp`, default UDP `5006` / `5007`):** Decodes Quarter-Frame (`0xF1`) and Full-Frame SysEx (`0xF0 0x7F ... 0xF7`) SMPTE timecode at 24/25/29.97DF/30 fps across all 14 operating modes whenever **MTC Reader** is enabled.
+2. **Separate Global MTC Receiver (`mtcCtrlUdp` / `mtcDataUdp`, default UDP `5006` / `5007`):** Decodes Quarter-Frame (`0xF1`) and Full-Frame SysEx (`0xF0 0x7F ... 0xF7`) SMPTE timecode at 24/25/29.97DF/30 fps across all 15 operating modes whenever **MTC Reader** is enabled.
 3. Both receivers register separate `_apple-midi._udp` Bonjour sessions, support `IN`/`OK`/`BY`/`CK` AppleMIDI control handshakes, and can discover/invite hosts from `/rtpmidi`.
 
 ---

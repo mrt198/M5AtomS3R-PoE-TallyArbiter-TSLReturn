@@ -445,6 +445,18 @@ char sc = states.charAt(vmix_input - 1); // '1'=Program (Red), '2'=Preview (Gree
 // renderScreen() shows Green PREVIEW on TP / TP_P2P whenever presenterCueActive is latched
 // processTallyData() prioritizes Program > Preview > Aux > Standby while keeping ch1state synced`,
     explanation: 'Preserves M5AtomS3R M5.Display/M5Canvas rendering and LwIP-safe WiFi.mode(WIFI_OFF) while eliminating browser save drops and bringing TP/TP_P2P Presenter cue feedback into full parity.'
+  },
+  {
+    category: 'sACN (E1.31 DMX), Art-Net Console Discovery & Tally Arbiter Chat',
+    original: `// Legacy: No DMX/sACN support; Tally Arbiter chat stored but never drawn`,
+    adapted: `// AtomS3R: E1.31 sACN + Art-Net ArtPoll / E1.31 Discovery + Scrolling TA Chat
+// sACN: udp.beginMulticast(IPAddress(239, 255, (uni >> 8) & 0xFF, uni & 0xFF), 5568);
+// Discovery: ArtPoll (UDP 6454, PA+1 -> sACN Uni) + E1.31 Discovery (239.255.250.214:5568)
+
+// Tally Arbiter ("messaging" event with supportsChat: true):
+// socket_Messaging() parses JSON array preserving commas/quotes into LastMessage
+// renderScreen() shifts DeviceName to y=40 and renders chat at y=57 (scrolling if >120px)`,
+    explanation: 'Allows lighting desks (ETC Eos, grandMA, QLab) to drive 6-color cue states over sACN DMX-over-IP with 1-click Art-Net/E1.31 console & multicast discovery, and renders Tally Arbiter web client chat messages directly below the channel name.'
   }
 ];
 

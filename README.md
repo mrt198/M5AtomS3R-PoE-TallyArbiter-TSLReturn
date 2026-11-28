@@ -6,7 +6,9 @@ A multi-protocol broadcast tally light, theatrical stage cue outstation, and SMP
 
 ## Key Capabilities & Recent Improvements
 
-- **14 Operating Modes:** Supports Tally Arbiter (`TP`, `Presenter`), standalone zero-server P2P (`TP_P2P`, `Presenter_P2P`), `vMix` (TCP API port `8099`), `TSL_31` (UDP/TCP), `TSL_50` (UDP/TCP), `Promptside` (UDP `8000`), `OSC_CueLight` (RSMCK iOS protocol UDP `53000`), `OSC` (with scrolling text ticker), `MSC_RTP_MIDI` (RP-002), `RTP_MIDI` (AppleMIDI 6-color priority), `ETC_CueSystem` (UDP `4000`), and `NMOS_IS07` (SMPTE ST 2110).
+- **15 Operating Modes:** Supports Tally Arbiter (`TP`, `Presenter`), standalone zero-server P2P (`TP_P2P`, `Presenter_P2P`), `vMix` (TCP API port `8099`), `SACN` (ANSI E1.31 DMX-over-IP UDP `5568`), `TSL_31` (UDP/TCP), `TSL_50` (UDP/TCP), `Promptside` (UDP `8000`), `OSC_CueLight` (RSMCK iOS protocol UDP `53000`), `OSC` (with scrolling text ticker), `MSC_RTP_MIDI` (RP-002), `RTP_MIDI` (AppleMIDI 6-color priority), `ETC_CueSystem` (UDP `4000`), and `NMOS_IS07` (SMPTE ST 2110).
+- **sACN (E1.31 DMX) Receiver & Console Discovery (`SACN` Mode):** Joins universe multicast `239.255.<Hi>.<Lo>` on UDP `5568` (also accepts unicast), validates E1.31 headers & DMX Start Code `0x00`, and maps configurable DMX channels (`1–512`, adjustable threshold `1–255`) with priority **Red > Green > Yellow > Blue > Purple > Orange**. Built-in **Art-Net `ArtPoll` (UDP `6454`) + ANSI E1.31 Universe Discovery (`239.255.250.214:5568`)** scans the LAN via `/api/sacn/discover` to detect console IPs, names, Art-Net Port-Addresses (`PA+1` → sACN Universe), and sACN multicast groups for 1-click subscription (`/api/sacn/select`).
+- **Tally Arbiter Web Client Chat (`TP` / `Presenter`):** Advertises `supportsChat: true`, parses Socket.IO `messaging` payloads cleanly (preserving commas/quotes), wakes the dimmed display on arrival, and renders the message directly below the channel name (horizontally scrolling when wider than the 128×128 screen), with a Clear option on the web dashboard.
 - **Standalone P2P Preview & Priority (`TP_P2P` / `Presenter_P2P`):**
   - Pressing the screen button in **`Presenter_P2P` (Presenter No TA)** mode immediately turns the screen **Green (`PREVIEW`)** while transmitting TSL `0x31` to the paired **`TP_P2P`** unit (matching Tally Arbiter behavior). An incoming `REDTALLY` Program signal from the TP unit takes priority over local Preview and persists across 2-second TP heartbeats.
   - **`TP_P2P`** switches to Green (`PREVIEW`) and displays `>>> PRESENTER CUE! <<<` when cued by the Presenter, and toggles Red (`PROGRAM`) on click.
@@ -17,7 +19,7 @@ A multi-protocol broadcast tally light, theatrical stage cue outstation, and SMP
 - **Dual AppleMIDI Receivers & Bonjour Discovery (`/rtpmidi`):**
   - Independent RFC 6295 UDP control/data receivers prevent port collisions when reading SMPTE timecode globally alongside any other mode:
     - **Mode Receiver** (default UDP `5004`/`5005`): 6-color rtpMIDI tallies, MSC RP-002 cues, and RTP-MIDI button return packets.
-    - **Separate Global MTC Receiver** (default UDP `5006`/`5007`): Always-on SMPTE MIDI Time Code (`HH:MM:SS:FF`) across all 14 modes.
+    - **Separate Global MTC Receiver** (default UDP `5006`/`5007`): Always-on SMPTE MIDI Time Code (`HH:MM:SS:FF`) across all 15 modes.
   - Supports Bonjour (`_apple-midi._udp`) registration, peer scanning (`/api/rtpmidi/discover`), and `IN`/`OK`/`BY`/`CK` AppleMIDI session handshakes.
 - **vMix Live Production Tally (`vMix` Mode):** Direct TCP `SUBSCRIBE TALLY` connection to vMix on port `8099` with configurable Input number, optional Preview/Cut button action, and Core 0 isolation so offline timeouts never block Core 1 UI rendering.
 - **Dual-Core FreeRTOS Stability & Non-Resetting Web `/save`:**
@@ -48,6 +50,7 @@ A multi-protocol broadcast tally light, theatrical stage cue outstation, and SMP
 | `OSC` | Open Sound Control (`8000`) | Toggles configured return | 6 tally colors + scrolling custom message ticker |
 | `ETC_CueSystem` | ETC CueSystem (UDP `4000`) | Sends `CS,<ch>,ACK\n` | Flashing Red Standby -> Solid Red ACK, Green GO |
 | `NMOS_IS07` | AMWA NMOS IS-07 / ST 2110 (`8235`) | Toggles On-Air state | Red On-Air, Green Preview, Orange Aux |
+| `SACN` | ANSI E1.31 DMX (UDP `5568`) | Toggles Diag screen | 6 DMX colors (`Red > Green > Yellow > Blue > Purple > Orange`) |
 
 ---
 
@@ -55,7 +58,7 @@ A multi-protocol broadcast tally light, theatrical stage cue outstation, and SMP
 
 This repository includes an interactive browser-based companion suite alongside the C++ firmware (`src/firmware/m5atoms3r_atompoe_tally_tsl.cpp`):
 
-- **Interactive AtomS3R Simulator:** Test all 14 operating modes, Screen 0/Screen 1 diagnostics, button gestures (single click, double click, hold), 6-axis IMU orientation, TSL packet inspector, MTC timecode, and AtomENV telemetry.
+- **Interactive AtomS3R Simulator:** Test all 15 operating modes, Screen 0/Screen 1 diagnostics, button gestures (single click, double click, hold), 6-axis IMU orientation, TSL packet inspector, Tally Arbiter scrolling chat, MTC timecode, and AtomENV telemetry.
 - **Web Portal Preview:** Interactive simulation of the onboard `AsyncWebServer` UI (`Dashboard /`, `Wi-Fi Config /wifi`, and `rtpMIDI & MTC /rtpmidi`).
 - **Firmware Source, User Manual & Arduino Troubleshooting:** Complete copy/download access to the firmware source, `platformio.ini`, protocol manual, and build/runtime fix notes.
 

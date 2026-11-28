@@ -53,6 +53,15 @@ interface DiscoveredMidiEndpoint {
   port: number;
 }
 
+interface DiscoveredDmxConsole {
+  protocol: 'Art-Net' | 'sACN';
+  name: string;
+  ip: string;
+  port: number;
+  artnetPortAddr: number;
+  universes: { universe: number; multicastIp: string }[];
+}
+
 export const WebPortalPreview: React.FC<WebPortalPreviewProps> = ({ state, setState }) => {
   const [portalPage, setPortalPage] = useState<'dashboard' | 'wifi' | 'rtpmidi'>('dashboard');
   const [formMode, setFormMode] = useState(state.operatingMode);
@@ -153,9 +162,23 @@ export const WebPortalPreview: React.FC<WebPortalPreviewProps> = ({ state, setSt
   const [formVmixLabel, setFormVmixLabel] = useState(state.vmixLabel);
   const [formVmixBtnAction, setFormVmixBtnAction] = useState(state.vmixBtnAction);
 
+  // sACN (E1.31 DMX) Receiver
+  const [formSacnUniverse, setFormSacnUniverse] = useState(state.sacnUniverse);
+  const [formSacnThreshold, setFormSacnThreshold] = useState(state.sacnThreshold);
+  const [formSacnLabel, setFormSacnLabel] = useState(state.sacnLabel);
+  const [formSacnChRed, setFormSacnChRed] = useState(state.sacnChRed);
+  const [formSacnChGreen, setFormSacnChGreen] = useState(state.sacnChGreen);
+  const [formSacnChYellow, setFormSacnChYellow] = useState(state.sacnChYellow);
+  const [formSacnChBlue, setFormSacnChBlue] = useState(state.sacnChBlue);
+  const [formSacnChPurple, setFormSacnChPurple] = useState(state.sacnChPurple);
+  const [formSacnChOrange, setFormSacnChOrange] = useState(state.sacnChOrange);
+
   const [savedSuccess, setSavedSuccess] = useState(false);
   const [isScanning, setIsScanning] = useState(false);
   const [discoveredPeers, setDiscoveredPeers] = useState<DiscoveredPeer[] | null>(null);
+  const [isScanningConsoles, setIsScanningConsoles] = useState(false);
+  const [discoveredConsoles, setDiscoveredConsoles] = useState<DiscoveredDmxConsole[] | null>(null);
+  const [sacnSelectNotice, setSacnSelectNotice] = useState<string | null>(null);
 
   // /wifi page state
   const [formWifiSsid, setFormWifiSsid] = useState(state.wifiSsid);
@@ -249,7 +272,16 @@ export const WebPortalPreview: React.FC<WebPortalPreviewProps> = ({ state, setSt
       vmixPort: formVmixPort,
       vmixInput: formVmixInput,
       vmixLabel: formVmixLabel,
-      vmixBtnAction: formVmixBtnAction
+      vmixBtnAction: formVmixBtnAction,
+      sacnUniverse: formSacnUniverse,
+      sacnThreshold: formSacnThreshold,
+      sacnLabel: formSacnLabel,
+      sacnChRed: formSacnChRed,
+      sacnChGreen: formSacnChGreen,
+      sacnChYellow: formSacnChYellow,
+      sacnChBlue: formSacnChBlue,
+      sacnChPurple: formSacnChPurple,
+      sacnChOrange: formSacnChOrange
     }));
     setSavedSuccess(true);
     setTimeout(() => setSavedSuccess(false), 2500);
@@ -301,6 +333,60 @@ export const WebPortalPreview: React.FC<WebPortalPreviewProps> = ({ state, setSt
     }));
     setSavedSuccess(true);
     setTimeout(() => setSavedSuccess(false), 2000);
+  };
+
+  const handleScanConsoles = () => {
+    setIsScanningConsoles(true);
+    setDiscoveredConsoles(null);
+    setSacnSelectNotice(null);
+    setTimeout(() => {
+      setIsScanningConsoles(false);
+      setDiscoveredConsoles([
+        {
+          protocol: 'sACN',
+          name: 'ETC Eos Apex / Ion Xe (E1.31)',
+          ip: '192.168.1.50',
+          port: 5568,
+          artnetPortAddr: -1,
+          universes: [
+            { universe: 1, multicastIp: '239.255.0.1' },
+            { universe: 2, multicastIp: '239.255.0.2' },
+            { universe: 10, multicastIp: '239.255.0.10' }
+          ]
+        },
+        {
+          protocol: 'Art-Net',
+          name: 'MA Lighting grandMA3 FOH',
+          ip: '192.168.1.60',
+          port: 6454,
+          artnetPortAddr: 0,
+          universes: [
+            { universe: 1, multicastIp: '239.255.0.1' },
+            { universe: 4, multicastIp: '239.255.0.4' }
+          ]
+        },
+        {
+          protocol: 'Art-Net',
+          name: 'ChamSys MagicQ MQ80',
+          ip: '192.168.1.72',
+          port: 6454,
+          artnetPortAddr: 2,
+          universes: [
+            { universe: 3, multicastIp: '239.255.0.3' }
+          ]
+        }
+      ]);
+    }, 750);
+  };
+
+  const handleSelectConsoleUniverse = (uni: number, multicastIp: string, consoleName: string) => {
+    setFormSacnUniverse(uni);
+    setState(prev => ({
+      ...prev,
+      sacnUniverse: uni
+    }));
+    setSacnSelectNotice(`Subscribed to Universe ${uni} (${multicastIp}) from ${consoleName} and saved to NVS!`);
+    setTimeout(() => setSacnSelectNotice(null), 3500);
   };
 
   const handleScanWifi = () => {
@@ -824,6 +910,7 @@ export const WebPortalPreview: React.FC<WebPortalPreviewProps> = ({ state, setSt
                   {state.operatingMode === 'Presenter_P2P' && 'P2P Preview Return'}
                   {state.operatingMode === 'TP_P2P' && 'P2P Program Return'}
                   {state.operatingMode === 'vMix' && 'vMix TCP Tally (8099)'}
+                  {state.operatingMode === 'SACN' && 'sACN DMX (UDP 5568)'}
                 </span>
               </div>
 
@@ -850,6 +937,21 @@ export const WebPortalPreview: React.FC<WebPortalPreviewProps> = ({ state, setSt
               <span>Radios: <strong className="text-cyan-400">{state.wifiDisabledForEth && !state.wifiKeepOnWithPoE ? 'OFF (PoE Precedence)' : state.wifiKeepOnWithPoE && state.ethernetCableConnected ? 'Dual-Active STA' : 'Active'}</strong></span>
               <span>Screen: <strong className="text-neutral-200">{state.isScreenDimmed ? 'Auto-Dimmed (10%)' : 'Active'}</strong></span>
             </div>
+
+            {(state.operatingMode === 'TP' || state.operatingMode === 'Presenter') && (
+              <div className="mt-2 pt-2 border-t border-neutral-700/50 flex items-center justify-between gap-2 text-xs">
+                <span className="text-neutral-400 truncate">
+                  Last TA Chat: <strong className="text-white">{state.taChatMessage || '(None)'}</strong>
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setState(prev => ({ ...prev, taChatMessage: '' }))}
+                  className="text-red-400 hover:text-red-300 font-mono text-[11px] cursor-pointer shrink-0"
+                >
+                  Clear
+                </button>
+              </div>
+            )}
           </div>
 
           {/* Configuration Form */}
@@ -884,6 +986,7 @@ export const WebPortalPreview: React.FC<WebPortalPreviewProps> = ({ state, setSt
                   <option value="RTP_MIDI">rtpMIDI / AppleMIDI Outstation (6 Colors with Priority)</option>
                   <option value="OSC">OSC (Open Sound Control with Scrolling Text Ticker)</option>
                   <option value="vMix">vMix Tally (TCP API Port 8099)</option>
+                  <option value="SACN">sACN (E1.31 DMX Receiver - UDP 5568)</option>
                 </select>
                 <p className="text-[11px] text-neutral-400 mt-1">
                   {formMode === 'Presenter' && 'Button click transmits Green TSL Preview cue (0x31) back to Tally Arbiter.'}
@@ -900,6 +1003,7 @@ export const WebPortalPreview: React.FC<WebPortalPreviewProps> = ({ state, setSt
                   {formMode === 'RTP_MIDI' && 'AppleMIDI / rtpMIDI on UDP 5004. Priority: Red > Flashing Red > Green > Yellow > Blue > White.'}
                   {formMode === 'OSC' && 'Open Sound Control on UDP 8000. Supports 6 tally colors plus custom scrolling text ticker.'}
                   {formMode === 'vMix' && 'Connects via TCP to vMix on port 8099 (SUBSCRIBE TALLY). Shows Red (Program 1) and Green (Preview 2) for the selected Input.'}
+                  {formMode === 'SACN' && 'ANSI E1.31 sACN DMX-over-IP receiver (UDP 5568, multicast 239.255.Hi.Lo). Priority: Red > Green > Yellow > Blue > Purple > Orange.'}
                 </p>
               </div>
 
@@ -2031,6 +2135,93 @@ export const WebPortalPreview: React.FC<WebPortalPreviewProps> = ({ state, setSt
                 </div>
               )}
 
+              {/* MODE AWARE SECTION: sACN (E1.31 DMX) Receiver */}
+              {formMode === 'SACN' && (
+                <div className="p-4 bg-neutral-900/90 rounded-xl border border-purple-900/50 space-y-3">
+                  <h3 className="text-xs font-bold text-purple-400 uppercase tracking-wider flex items-center gap-1.5">
+                    <Radio className="w-3.5 h-3.5" />
+                    <span>sACN / E1.31 DMX Receiver (UDP 5568)</span>
+                  </h3>
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                    <div>
+                      <label className="block text-[11px] font-medium text-neutral-400 mb-1">
+                        sACN Universe (1-63999)
+                      </label>
+                      <input
+                        type="number"
+                        min={1}
+                        max={63999}
+                        value={formSacnUniverse}
+                        onChange={(e) => setFormSacnUniverse(Math.max(1, Math.min(63999, parseInt(e.target.value) || 1)))}
+                        className="w-full bg-neutral-950 border border-neutral-700 rounded-lg px-3 py-1.5 text-xs font-mono text-white"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[11px] font-medium text-neutral-400 mb-1">
+                        Active Threshold (1-255)
+                      </label>
+                      <input
+                        type="number"
+                        min={1}
+                        max={255}
+                        value={formSacnThreshold}
+                        onChange={(e) => setFormSacnThreshold(Math.max(1, Math.min(255, parseInt(e.target.value) || 128)))}
+                        className="w-full bg-neutral-950 border border-neutral-700 rounded-lg px-3 py-1.5 text-xs font-mono text-white"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[11px] font-medium text-neutral-400 mb-1">
+                        Display Label (Optional)
+                      </label>
+                      <input
+                        type="text"
+                        value={formSacnLabel}
+                        onChange={(e) => setFormSacnLabel(e.target.value)}
+                        placeholder={`sACN U${formSacnUniverse}`}
+                        className="w-full bg-neutral-950 border border-neutral-700 rounded-lg px-3 py-1.5 text-xs font-mono text-white"
+                      />
+                    </div>
+                  </div>
+                  <div className="p-2.5 bg-neutral-950 border border-purple-900/40 rounded-lg text-[11px] font-mono text-purple-300 flex flex-wrap items-center justify-between gap-2">
+                    <span>
+                      Computed Multicast IP: <strong className="text-white">239.255.{(formSacnUniverse >> 8) & 0xff}.{formSacnUniverse & 0xff}</strong> (UDP 5568)
+                    </span>
+                    <span className="text-[10px] text-neutral-400">E1.31 Root Vector 0x04 · DMX Start 0x00</span>
+                  </div>
+                  <div className="pt-2 border-t border-neutral-800">
+                    <div className="text-[10px] text-neutral-400 font-mono mb-2">
+                      DMX Channels 1–512 (0 = Disabled · Priority: Red &gt; Green &gt; Yellow &gt; Blue &gt; Purple &gt; Orange):
+                    </div>
+                    <div className="grid grid-cols-3 sm:grid-cols-6 gap-2 text-xs font-mono">
+                      <div>
+                        <label className="block text-[10px] text-red-400 mb-0.5">Red Ch</label>
+                        <input type="number" min={0} max={512} value={formSacnChRed} onChange={(e) => setFormSacnChRed(Math.max(0, Math.min(512, parseInt(e.target.value) || 0)))} className="w-full bg-neutral-950 border border-neutral-700 rounded px-2 py-1 text-white" />
+                      </div>
+                      <div>
+                        <label className="block text-[10px] text-emerald-400 mb-0.5">Green Ch</label>
+                        <input type="number" min={0} max={512} value={formSacnChGreen} onChange={(e) => setFormSacnChGreen(Math.max(0, Math.min(512, parseInt(e.target.value) || 0)))} className="w-full bg-neutral-950 border border-neutral-700 rounded px-2 py-1 text-white" />
+                      </div>
+                      <div>
+                        <label className="block text-[10px] text-yellow-400 mb-0.5">Yellow Ch</label>
+                        <input type="number" min={0} max={512} value={formSacnChYellow} onChange={(e) => setFormSacnChYellow(Math.max(0, Math.min(512, parseInt(e.target.value) || 0)))} className="w-full bg-neutral-950 border border-neutral-700 rounded px-2 py-1 text-white" />
+                      </div>
+                      <div>
+                        <label className="block text-[10px] text-blue-400 mb-0.5">Blue Ch</label>
+                        <input type="number" min={0} max={512} value={formSacnChBlue} onChange={(e) => setFormSacnChBlue(Math.max(0, Math.min(512, parseInt(e.target.value) || 0)))} className="w-full bg-neutral-950 border border-neutral-700 rounded px-2 py-1 text-white" />
+                      </div>
+                      <div>
+                        <label className="block text-[10px] text-purple-400 mb-0.5">Purple Ch</label>
+                        <input type="number" min={0} max={512} value={formSacnChPurple} onChange={(e) => setFormSacnChPurple(Math.max(0, Math.min(512, parseInt(e.target.value) || 0)))} className="w-full bg-neutral-950 border border-neutral-700 rounded px-2 py-1 text-white" />
+                      </div>
+                      <div>
+                        <label className="block text-[10px] text-orange-400 mb-0.5">Orange Ch</label>
+                        <input type="number" min={0} max={512} value={formSacnChOrange} onChange={(e) => setFormSacnChOrange(Math.max(0, Math.min(512, parseInt(e.target.value) || 0)))} className="w-full bg-neutral-950 border border-neutral-700 rounded px-2 py-1 text-white" />
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              )}
+
               <button
                 type="submit"
                 className="w-full py-2.5 px-4 bg-blue-600 hover:bg-blue-500 text-white font-semibold rounded-lg text-sm flex items-center justify-center gap-2 transition-colors shadow-lg shadow-blue-900/40 cursor-pointer"
@@ -2101,6 +2292,86 @@ export const WebPortalPreview: React.FC<WebPortalPreviewProps> = ({ state, setSt
                         <Link2 className="w-3.5 h-3.5" />
                         <span>Pair Target</span>
                       </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* Art-Net & E1.31 sACN Lighting Console Discovery Card (Visible in SACN mode) */}
+          {formMode === 'SACN' && (
+            <div className="bg-neutral-800/80 border border-purple-800/40 rounded-xl p-5 shadow-md space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <h2 className="text-sm font-bold text-white uppercase tracking-wider flex items-center gap-2">
+                    <Search className="w-4 h-4 text-purple-400" />
+                    <span>Lighting Console Discovery (Art-Net + E1.31 sACN)</span>
+                  </h2>
+                  <p className="text-xs text-neutral-400 mt-0.5">
+                    Sends Art-Net <code className="text-amber-300">ArtPoll</code> (UDP 6454) to discover console IPs &amp; Port-Addresses (mapped PA+1 &rarr; sACN Universe) and joins ANSI E1.31 Universe Discovery (<code className="text-purple-300">239.255.250.214:5568</code>).
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={handleScanConsoles}
+                  disabled={isScanningConsoles}
+                  className="px-3.5 py-1.5 bg-purple-600 hover:bg-purple-500 disabled:opacity-50 text-white rounded-lg text-xs font-semibold flex items-center gap-1.5 shadow-md cursor-pointer shrink-0"
+                >
+                  <Search className={`w-3.5 h-3.5 ${isScanningConsoles ? 'animate-spin' : ''}`} />
+                  <span>{isScanningConsoles ? 'Polling Consoles...' : 'Scan Consoles'}</span>
+                </button>
+              </div>
+
+              {sacnSelectNotice && (
+                <div className="p-2.5 bg-emerald-950 border border-emerald-600/50 rounded-lg flex items-center gap-2 text-xs font-mono text-emerald-300">
+                  <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
+                  <span>{sacnSelectNotice}</span>
+                </div>
+              )}
+
+              {discoveredConsoles && (
+                <div className="space-y-2.5 pt-2 border-t border-neutral-700/60 font-mono text-xs">
+                  {discoveredConsoles.map((c, idx) => (
+                    <div
+                      key={idx}
+                      className="p-3 bg-neutral-900 border border-neutral-700/80 rounded-lg space-y-2"
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex items-center gap-2">
+                          <span className="font-bold text-white text-xs">{c.name}</span>
+                          <span
+                            className={`px-1.5 py-0.5 rounded text-[10px] font-bold uppercase border ${
+                              c.protocol === 'Art-Net'
+                                ? 'bg-amber-950 text-amber-300 border-amber-700'
+                                : 'bg-purple-950 text-purple-300 border-purple-700'
+                            }`}
+                          >
+                            {c.protocol}
+                          </span>
+                        </div>
+                        <span className="text-[11px] text-neutral-400">
+                          IP: <span className="text-neutral-200">{c.ip}</span> | Port: {c.port}
+                          {c.protocol === 'Art-Net' && c.artnetPortAddr >= 0 && ` | PA ${c.artnetPortAddr} (+1 sACN)`}
+                        </span>
+                      </div>
+
+                      <div className="flex flex-wrap gap-1.5">
+                        {c.universes.map((u) => (
+                          <button
+                            key={u.universe}
+                            type="button"
+                            onClick={() => handleSelectConsoleUniverse(u.universe, u.multicastIp, c.name)}
+                            className={`px-2.5 py-1 rounded text-[11px] font-semibold border transition-colors cursor-pointer ${
+                              formSacnUniverse === u.universe
+                                ? 'bg-emerald-700 text-white border-emerald-500'
+                                : 'bg-neutral-950 hover:bg-purple-900/50 text-purple-200 border-neutral-700 hover:border-purple-500'
+                            }`}
+                          >
+                            Use Uni {u.universe} ({u.multicastIp})
+                          </button>
+                        ))}
+                      </div>
                     </div>
                   ))}
                 </div>

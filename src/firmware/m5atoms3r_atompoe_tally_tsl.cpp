@@ -146,6 +146,7 @@ bool LAST_MSG                 = false;
 // - "Promptside": Promptside Theatrical Cue Light Outstation (promptside.co)
 // - "MSC_RTP_MIDI": MIDI Show Control (MSC) over rtpMIDI (RP-002)
 // - "vMix": vMix Live Production Switcher Tally (TCP API port 8099)
+// - "SACN": sACN (E1.31 DMX) Receiver (Red, Green, Yellow, Blue, Purple, Orange)
 String operatingMode    = "TP";           // Default mode
 String pairingGroup     = "Studio-1";     // mDNS / DNS-SD pairing group
 String pairedTargetIP   = "";             // Target IP of paired unit in P2P mode
@@ -305,6 +306,53 @@ int    vmix_tally_val         = 0;               // 0=Off, 1=Program (Red), 2=Pr
 WiFiClient vmixClient;
 String vmixRxBuffer           = "";
 
+// sACN (E1.31 DMX) Receiver Configuration & State
+int    sacn_port              = 5568;  // Standard E1.31 sACN UDP port
+int    sacn_universe          = 1;     // DMX Universe (1-63999; Multicast 239.255.Hi.Lo)
+int    sacn_threshold         = 128;   // Trigger DMX level threshold (1-255, default 128 = 50%)
+int    sacn_ch_red            = 1;     // DMX Channel for Red (1-512, 0 = disabled)
+int    sacn_ch_green          = 2;     // DMX Channel for Green
+int    sacn_ch_yellow         = 3;     // DMX Channel for Yellow
+int    sacn_ch_blue           = 4;     // DMX Channel for Blue
+int    sacn_ch_purple         = 5;     // DMX Channel for Purple
+int    sacn_ch_orange         = 6;     // DMX Channel for Orange
+String sacn_label             = "";    // Optional display label (defaults to sACN Uni N)
+String sacn_source_name       = "";    // Last E1.31 sender source name
+String sacn_source_ip         = "";    // Last E1.31 sender IP address
+uint8_t sacn_val_red          = 0;
+uint8_t sacn_val_green        = 0;
+uint8_t sacn_val_yellow       = 0;
+uint8_t sacn_val_blue         = 0;
+uint8_t sacn_val_purple       = 0;
+uint8_t sacn_val_orange       = 0;
+bool   sacn_active_red        = false;
+bool   sacn_active_green      = false;
+bool   sacn_active_yellow     = false;
+bool   sacn_active_blue       = false;
+bool   sacn_active_purple     = false;
+bool   sacn_active_orange     = false;
+volatile bool newTaChatWake   = false;
+
+// Art-Net (UDP 6454) & E1.31 sACN Universe Discovery (239.255.250.214:5568)
+struct DiscoveredDmxConsole {
+  String protocol;      // "Art-Net" or "sACN"
+  String name;          // Console / Node Short or Long Name
+  String ip;            // Source IPv4
+  uint16_t port;        // 6454 or 5568
+  int artnetPortAddr;   // First 0-based Art-Net Port-Address (-1 for pure sACN)
+  int universes[8];     // Mapped or advertised 1-based sACN Universes
+  int universeCount;
+};
+#define MAX_DISCOVERED_DMX_CONSOLES 12
+DiscoveredDmxConsole discoveredConsoles[MAX_DISCOVERED_DMX_CONSOLES];
+int discoveredConsoleCount = 0;
+WiFiUDP artnetScanUdp;
+WiFiUDP sacnDiscUdp;
+volatile bool sacnArtnetScanRequested = false;
+bool sacnArtnetScanActive = false;
+bool sacnWasListeningBeforeScan = false;
+unsigned long sacnArtnetScanStartMs = 0;
+
 // Wi-Fi Precedence State & Saved STA Credentials (disable Wi-Fi when PoE Ethernet is active unless keep-on is enabled)
 String wifi_ssid            = "";
 String wifi_pass            = "";
@@ -435,6 +483,13 @@ void sendOSCCueLightState(String stateName);
 void processPromptsidePacket(uint8_t* buf, int len, IPAddress remoteIP, uint16_t remotePort);
 void sendPromptsideAck();
 void processMSCRTPMidiPacket(uint8_t* buf, int len, IPAddress remoteIP, uint16_t remotePort);
+void processSACNPacket(uint8_t* buf, int len);
+void evaluateSACNState();
+String computeSacnMulticast(int uni);
+void addDiscoveredDmxConsole(const String& proto, const String& name, const String& ip, uint16_t port, int artnetPortAddr, int uni);
+void startSacnArtnetScan();
+void processSacnArtnetScan();
+bool startActiveUdpListener();
 void applyTimezoneConfig();
 void discoverNMOSRegistrationServer();
 void checkEthernetWifiPrecedence();
@@ -515,6 +570,10 @@ bool isMSCRTPMidi() {
 
 bool isVmix() {
   return operatingMode == "vMix";
+}
+
+bool isSACN() {
+  return operatingMode == "SACN";
 }
 
 bool usesTallyArbiter() {
@@ -819,6 +878,7 @@ uint16_t getActiveListenPort() {
   if (isTSL50Listener()) return tsl50_port;
   if (isOSCCueLight()) return osccue_port;
   if (isVmix()) return (uint16_t)vmix_port;
+  if (isSACN()) return (uint16_t)sacn_port;
   return (uint16_t)atoi(tallyarbiter_TSLport);
 }
 
@@ -834,8 +894,25 @@ const char* getActiveRoleTag() {
   if (isTSL50Listener()) return "tsl50";
   if (isOSCCueLight()) return "osccue";
   if (isVmix()) return "vmix";
+  if (isSACN()) return "sacn";
   if (isNMOSIS07()) return "nmos";
   return "tally";
+}
+
+bool startActiveUdpListener() {
+  udp.stop();
+  uint16_t listenPort = getActiveListenPort();
+  if (isSACN()) {
+    int uni = constrain(sacn_universe, 1, 63999);
+    IPAddress mcastIP(239, 255, (uni >> 8) & 0xFF, uni & 0xFF);
+    bool ok = udp.beginMulticast(mcastIP, listenPort);
+    if (!ok) {
+      ok = udp.begin(listenPort);
+    }
+    logger(String("[sACN] Listening on UDP ") + String(listenPort) + " (Universe " + String(uni) + ", Mcast " + mcastIP.toString() + ")", "info");
+    return ok;
+  }
+  return udp.begin(listenPort);
 }
 
 void finishTemporaryWifiScanIfNeeded() {
@@ -1121,7 +1198,7 @@ void processIncomingTSL() {
 
 void processSingleUdpPacket(int packetSize) {
   if (packetSize <= 0) return;
-  byte packetBuffer[512];
+  byte packetBuffer[700];
   int len = udp.read(packetBuffer, sizeof(packetBuffer) - 1);
   while (udp.available()) {
     udp.read(); // Flush excess bytes on busy broadcast networks
@@ -1199,6 +1276,12 @@ void processSingleUdpPacket(int packetSize) {
     // 2. OSC Mode
     if (isOSC()) {
       processOSCPacket(packetBuffer, len);
+      return;
+    }
+
+    // 2.5 sACN (E1.31 DMX) Receiver Mode
+    if (isSACN()) {
+      processSACNPacket(packetBuffer, len);
       return;
     }
 
@@ -1756,6 +1839,343 @@ void evaluateRTPMidiState() {
   renderScreen();
 }
 
+// Evaluate sACN DMX Color Priority: Red > Green > Yellow > Blue > Purple > Orange > Off
+void evaluateSACNState() {
+  if (taStateMutex != NULL && xSemaphoreTake(taStateMutex, pdMS_TO_TICKS(10)) == pdTRUE) {
+    if (sacn_active_red) {
+      actualType = "\"program\"";
+      actualColor = "#FF0000";
+    } else if (sacn_active_green) {
+      actualType = "\"preview\"";
+      actualColor = "#00FF00";
+    } else if (sacn_active_yellow) {
+      actualType = "\"yellow\"";
+      actualColor = "#FFFF00";
+    } else if (sacn_active_blue) {
+      actualType = "\"blue\"";
+      actualColor = "#0088FF";
+    } else if (sacn_active_purple) {
+      actualType = "\"purple\"";
+      actualColor = "#A855F7";
+    } else if (sacn_active_orange) {
+      actualType = "\"orange\"";
+      actualColor = "#FF8800";
+    } else {
+      actualType = "";
+      actualColor = "";
+    }
+    xSemaphoreGive(taStateMutex);
+  } else {
+    if (sacn_active_red) {
+      actualType = "\"program\"";
+      actualColor = "#FF0000";
+    } else if (sacn_active_green) {
+      actualType = "\"preview\"";
+      actualColor = "#00FF00";
+    } else if (sacn_active_yellow) {
+      actualType = "\"yellow\"";
+      actualColor = "#FFFF00";
+    } else if (sacn_active_blue) {
+      actualType = "\"blue\"";
+      actualColor = "#0088FF";
+    } else if (sacn_active_purple) {
+      actualType = "\"purple\"";
+      actualColor = "#A855F7";
+    } else if (sacn_active_orange) {
+      actualType = "\"orange\"";
+      actualColor = "#FF8800";
+    } else {
+      actualType = "";
+      actualColor = "";
+    }
+  }
+  renderScreen();
+}
+
+// Parse ANSI E1.31 (Streaming ACN) DMX over IP packet
+void processSACNPacket(uint8_t* buf, int len) {
+  if (len < 127) return;
+  // Validate E1.31 Root Layer Preamble (0x0010) & ACN Packet Identifier "ASC-E1.17\0\0\0"
+  if (buf[0] != 0x00 || buf[1] != 0x10) return;
+  static const uint8_t acnId[12] = { 'A', 'S', 'C', '-', 'E', '1', '.', '1', '7', 0x00, 0x00, 0x00 };
+  if (memcmp(buf + 4, acnId, 12) != 0) return;
+
+  // Root Vector == 0x00000004 (VECTOR_ROOT_E131_DATA) & Framing Vector == 0x00000002
+  if (buf[18] != 0x00 || buf[19] != 0x00 || buf[20] != 0x00 || buf[21] != 0x04) return;
+  if (buf[40] != 0x00 || buf[41] != 0x00 || buf[42] != 0x00 || buf[43] != 0x02) return;
+
+  // Universe check (big-endian bytes 113..114)
+  uint16_t pktUni = ((uint16_t)buf[113] << 8) | buf[114];
+  if ((int)pktUni != sacn_universe) return;
+
+  // DMP Vector == 0x02 & DMX Start Code == 0x00
+  if (buf[117] != 0x02) return;
+  if (buf[125] != 0x00) return;
+
+  char srcBuf[65];
+  memcpy(srcBuf, buf + 44, 64);
+  srcBuf[64] = '\0';
+  String newSrc = String(srcBuf);
+  newSrc.trim();
+  String newSrcIp = udp.remoteIP().toString();
+  bool srcChanged = (newSrc.length() > 0 && newSrc != sacn_source_name) || (newSrcIp.length() > 0 && newSrcIp != sacn_source_ip);
+  if (newSrc.length() > 0) sacn_source_name = newSrc;
+  if (newSrcIp.length() > 0 && newSrcIp != "0.0.0.0") sacn_source_ip = newSrcIp;
+
+  // Stream_Terminated bit (Options byte 112 bit 6) clears active DMX state cleanly
+  bool streamTerminated = (buf[112] & 0x40) != 0;
+  int dmxSlots = len - 126;
+  if (dmxSlots > 512) dmxSlots = 512;
+
+  auto readDmx = [&](int ch) -> uint8_t {
+    if (streamTerminated || ch < 1 || ch > dmxSlots || ch > 512) return 0;
+    return buf[125 + ch];
+  };
+
+  int thr = constrain(sacn_threshold, 1, 255);
+  sacn_val_red    = readDmx(sacn_ch_red);
+  sacn_val_green  = readDmx(sacn_ch_green);
+  sacn_val_yellow = readDmx(sacn_ch_yellow);
+  sacn_val_blue   = readDmx(sacn_ch_blue);
+  sacn_val_purple = readDmx(sacn_ch_purple);
+  sacn_val_orange = readDmx(sacn_ch_orange);
+
+  bool nextRed    = (sacn_ch_red > 0 && sacn_val_red >= thr);
+  bool nextGreen  = (sacn_ch_green > 0 && sacn_val_green >= thr);
+  bool nextYellow = (sacn_ch_yellow > 0 && sacn_val_yellow >= thr);
+  bool nextBlue   = (sacn_ch_blue > 0 && sacn_val_blue >= thr);
+  bool nextPurple = (sacn_ch_purple > 0 && sacn_val_purple >= thr);
+  bool nextOrange = (sacn_ch_orange > 0 && sacn_val_orange >= thr);
+
+  bool stateChanged = (nextRed != sacn_active_red || nextGreen != sacn_active_green ||
+                       nextYellow != sacn_active_yellow || nextBlue != sacn_active_blue ||
+                       nextPurple != sacn_active_purple || nextOrange != sacn_active_orange);
+
+  sacn_active_red    = nextRed;
+  sacn_active_green  = nextGreen;
+  sacn_active_yellow = nextYellow;
+  sacn_active_blue   = nextBlue;
+  sacn_active_purple = nextPurple;
+  sacn_active_orange = nextOrange;
+
+  if (stateChanged || srcChanged) {
+    evaluateSACNState();
+  }
+}
+
+// Compute ANSI E1.31 sACN Multicast Group IP for Universe 1..63999 (239.255.Hi.Lo)
+String computeSacnMulticast(int uni) {
+  int u = constrain(uni, 1, 63999);
+  IPAddress mcast(239, 255, (u >> 8) & 0xFF, u & 0xFF);
+  return mcast.toString();
+}
+
+void addDiscoveredDmxConsole(const String& proto, const String& name, const String& ip, uint16_t port, int artnetPortAddr, int uni) {
+  int u = constrain(uni, 1, 63999);
+  for (int i = 0; i < discoveredConsoleCount; i++) {
+    if (discoveredConsoles[i].ip == ip && discoveredConsoles[i].protocol == proto) {
+      if (name.length() > 0 && (discoveredConsoles[i].name.length() == 0 || discoveredConsoles[i].name == "Art-Net Node")) {
+        discoveredConsoles[i].name = name;
+      }
+      for (int j = 0; j < discoveredConsoles[i].universeCount; j++) {
+        if (discoveredConsoles[i].universes[j] == u) return;
+      }
+      if (discoveredConsoles[i].universeCount < 8) {
+        discoveredConsoles[i].universes[discoveredConsoles[i].universeCount++] = u;
+      }
+      return;
+    }
+  }
+  if (discoveredConsoleCount >= MAX_DISCOVERED_DMX_CONSOLES) return;
+  DiscoveredDmxConsole& c = discoveredConsoles[discoveredConsoleCount++];
+  c.protocol = proto;
+  c.name = name.length() > 0 ? name : (proto + " Console");
+  c.ip = ip;
+  c.port = port;
+  c.artnetPortAddr = artnetPortAddr;
+  c.universes[0] = u;
+  c.universeCount = 1;
+}
+
+// Start non-blocking Core 1 discovery scan using Art-Net ArtPoll (UDP 6454) + E1.31 Universe Discovery (239.255.250.214:5568)
+void startSacnArtnetScan() {
+  if (!networkConnected) {
+    sacnArtnetScanActive = false;
+    return;
+  }
+  discoveredConsoleCount = 0;
+  artnetScanUdp.stop();
+  sacnDiscUdp.stop();
+
+  // Temporarily release main E1.31 UDP 5568 socket if active so E1.31 Discovery (239.255.250.214:5568) joins cleanly
+  if (isSACN() && udpStarted && sacn_port == 5568) {
+    udp.stop();
+    udpStarted = false;
+    sacnWasListeningBeforeScan = true;
+  } else {
+    sacnWasListeningBeforeScan = false;
+  }
+
+  artnetScanUdp.begin(6454);
+  if (!sacnDiscUdp.beginMulticast(IPAddress(239, 255, 250, 214), 5568)) {
+    sacnDiscUdp.begin(5568);
+  }
+
+  // Build 14-byte Art-Net ArtPoll Packet (OpCode 0x2000, ProtVer 14)
+  static const uint8_t artPollPkt[14] = {
+    'A', 'r', 't', '-', 'N', 'e', 't', 0x00,
+    0x00, 0x20, // OpPoll (0x2000 little-endian)
+    0x00, 0x0E, // ProtVer 14
+    0x02,       // Flags (send ArtPollReply on change)
+    0x10        // DiagPriority low
+  };
+
+  // Send ArtPoll to limited broadcast (255.255.255.255) and subnet directed broadcast
+  artnetScanUdp.beginPacket(IPAddress(255, 255, 255, 255), 6454);
+  artnetScanUdp.write(artPollPkt, sizeof(artPollPkt));
+  artnetScanUdp.endPacket();
+
+  if (isEthernetActive()) {
+    IPAddress lip = ETH.localIP();
+    IPAddress mask = ETH.subnetMask();
+    IPAddress bcast((lip[0] & mask[0]) | (~mask[0] & 0xFF),
+                    (lip[1] & mask[1]) | (~mask[1] & 0xFF),
+                    (lip[2] & mask[2]) | (~mask[2] & 0xFF),
+                    (lip[3] & mask[3]) | (~mask[3] & 0xFF));
+    if (bcast != IPAddress(255, 255, 255, 255)) {
+      artnetScanUdp.beginPacket(bcast, 6454);
+      artnetScanUdp.write(artPollPkt, sizeof(artPollPkt));
+      artnetScanUdp.endPacket();
+    }
+  } else if (WiFi.status() == WL_CONNECTED) {
+    IPAddress lip = WiFi.localIP();
+    IPAddress mask = WiFi.subnetMask();
+    IPAddress bcast((lip[0] & mask[0]) | (~mask[0] & 0xFF),
+                    (lip[1] & mask[1]) | (~mask[1] & 0xFF),
+                    (lip[2] & mask[2]) | (~mask[2] & 0xFF),
+                    (lip[3] & mask[3]) | (~mask[3] & 0xFF));
+    if (bcast != IPAddress(255, 255, 255, 255)) {
+      artnetScanUdp.beginPacket(bcast, 6454);
+      artnetScanUdp.write(artPollPkt, sizeof(artPollPkt));
+      artnetScanUdp.endPacket();
+    }
+  }
+
+  // If we recently received a live E1.31 sender on the active universe, include it immediately
+  if (sacn_source_ip.length() > 0 && sacn_source_ip != "0.0.0.0") {
+    addDiscoveredDmxConsole("sACN", sacn_source_name.length() > 0 ? sacn_source_name : "Active sACN Source",
+                            sacn_source_ip, (uint16_t)sacn_port, -1, sacn_universe);
+  }
+
+  sacnArtnetScanActive = true;
+  sacnArtnetScanStartMs = millis();
+  logger("[sACN/Art-Net] Sent ArtPoll (UDP 6454) & joined E1.31 Discovery (239.255.250.214:5568)...", "info");
+}
+
+void processSacnArtnetScan() {
+  if (!sacnArtnetScanActive) return;
+
+  uint8_t rxBuf[640];
+  int pkt = 0;
+
+  // 1. Drain ArtPollReply packets on UDP 6454
+  int maxPoll = 6;
+  while (maxPoll-- > 0 && (pkt = artnetScanUdp.parsePacket()) > 0) {
+    int len = artnetScanUdp.read(rxBuf, min(pkt, (int)sizeof(rxBuf)));
+    if (len >= 207 && memcmp(rxBuf, "Art-Net\0", 8) == 0 && rxBuf[8] == 0x00 && rxBuf[9] == 0x21) {
+      IPAddress srcIp = artnetScanUdp.remoteIP();
+      if ((uint32_t)srcIp == 0) {
+        srcIp = IPAddress(rxBuf[10], rxBuf[11], rxBuf[12], rxBuf[13]);
+      }
+      String ipStr = srcIp.toString();
+
+      char shortBuf[19];
+      memcpy(shortBuf, rxBuf + 26, 18);
+      shortBuf[18] = '\0';
+      char longBuf[65];
+      memcpy(longBuf, rxBuf + 44, 64);
+      longBuf[64] = '\0';
+      String nodeName = String(longBuf);
+      nodeName.trim();
+      if (nodeName.length() == 0) {
+        nodeName = String(shortBuf);
+        nodeName.trim();
+      }
+      if (nodeName.length() == 0) nodeName = "Art-Net Console";
+
+      int netSwitch = rxBuf[18] & 0x7F;
+      int subSwitch = rxBuf[19] & 0x0F;
+      int numPorts = min((int)rxBuf[173], 4);
+      bool addedAny = false;
+
+      for (int p = 0; p < 4; p++) {
+        uint8_t portType = rxBuf[174 + p];
+        if (p < numPorts || (portType & 0xC0) != 0) {
+          // Prefer SwOut (console output universe) if output bit set, else SwIn
+          uint8_t sw = (portType & 0x80) ? rxBuf[190 + p] : ((portType & 0x40) ? rxBuf[186 + p] : rxBuf[190 + p]);
+          int portAddr = (netSwitch << 8) | (subSwitch << 4) | (sw & 0x0F);
+          int mappedUni = constrain(portAddr + 1, 1, 63999);
+          addDiscoveredDmxConsole("Art-Net", nodeName, ipStr, 6454, portAddr, mappedUni);
+          addedAny = true;
+        }
+      }
+      if (!addedAny) {
+        int portAddr = (netSwitch << 8) | (subSwitch << 4);
+        int mappedUni = constrain(portAddr + 1, 1, 63999);
+        addDiscoveredDmxConsole("Art-Net", nodeName, ipStr, 6454, portAddr, mappedUni);
+      }
+    }
+  }
+
+  // 2. Drain ANSI E1.31-2018 Universe Discovery & live Data packets on UDP 5568
+  int maxSacn = 6;
+  static const uint8_t acnId[12] = { 'A', 'S', 'C', '-', 'E', '1', '.', '1', '7', 0x00, 0x00, 0x00 };
+  while (maxSacn-- > 0 && (pkt = sacnDiscUdp.parsePacket()) > 0) {
+    int len = sacnDiscUdp.read(rxBuf, min(pkt, (int)sizeof(rxBuf)));
+    if (len >= 120 && rxBuf[0] == 0x00 && rxBuf[1] == 0x10 && memcmp(rxBuf + 4, acnId, 12) == 0) {
+      String ipStr = sacnDiscUdp.remoteIP().toString();
+      char srcBuf[65];
+      memcpy(srcBuf, rxBuf + 44, 64);
+      srcBuf[64] = '\0';
+      String srcName = String(srcBuf);
+      srcName.trim();
+      if (srcName.length() == 0) srcName = "sACN Source";
+
+      // Root Vector 0x00000008 = E1.31 Extended (Universe Discovery)
+      if (rxBuf[18] == 0x00 && rxBuf[19] == 0x00 && rxBuf[20] == 0x00 && rxBuf[21] == 0x08 &&
+          rxBuf[40] == 0x00 && rxBuf[41] == 0x00 && rxBuf[42] == 0x00 && rxBuf[43] == 0x02 &&
+          rxBuf[114] == 0x00 && rxBuf[115] == 0x00 && rxBuf[116] == 0x00 && rxBuf[117] == 0x01) {
+        for (int off = 120; off + 1 < len; off += 2) {
+          uint16_t u = ((uint16_t)rxBuf[off] << 8) | rxBuf[off + 1];
+          if (u >= 1 && u <= 63999) {
+            addDiscoveredDmxConsole("sACN", srcName, ipStr, 5568, -1, (int)u);
+          }
+        }
+      }
+      // Root Vector 0x00000004 = E1.31 Data Packet
+      else if (len >= 126 && rxBuf[18] == 0x00 && rxBuf[19] == 0x00 && rxBuf[20] == 0x00 && rxBuf[21] == 0x04 &&
+               rxBuf[40] == 0x00 && rxBuf[41] == 0x00 && rxBuf[42] == 0x00 && rxBuf[43] == 0x02) {
+        uint16_t u = ((uint16_t)rxBuf[113] << 8) | rxBuf[114];
+        if (u >= 1 && u <= 63999) {
+          addDiscoveredDmxConsole("sACN", srcName, ipStr, 5568, -1, (int)u);
+        }
+      }
+    }
+  }
+
+  // Complete scan window after 1600 ms and restore normal active UDP listener
+  if (millis() - sacnArtnetScanStartMs >= 1600) {
+    artnetScanUdp.stop();
+    sacnDiscUdp.stop();
+    sacnArtnetScanActive = false;
+    if (sacnWasListeningBeforeScan || isSACN()) {
+      udpStarted = startActiveUdpListener();
+      sacnWasListeningBeforeScan = false;
+    }
+    logger(String("[sACN/Art-Net] Discovery scan finished. Found ") + String(discoveredConsoleCount) + " console(s).", "info");
+  }
+}
+
 // ==========================================
 // OSC (Open Sound Control) Parser
 // ==========================================
@@ -2211,11 +2631,13 @@ void renderScreen() {
   String snapActualType = actualType;
   String snapActualColor = actualColor;
   String snapDeviceName = DeviceName;
+  String snapLastMessage = LastMessage;
   int snapVmixTallyVal = vmix_tally_val;
   if (taStateMutex != NULL && xSemaphoreTake(taStateMutex, pdMS_TO_TICKS(10)) == pdTRUE) {
     snapActualType = actualType;
     snapActualColor = actualColor;
     snapDeviceName = DeviceName;
+    snapLastMessage = LastMessage;
     snapVmixTallyVal = vmix_tally_val;
     xSemaphoreGive(taStateMutex);
   }
@@ -2379,11 +2801,11 @@ void renderScreen() {
   } else if (snapActualType == "\"program\"") {
     bgColor = TFT_RED;
     textColor = TFT_WHITE;
-    statusLabel = isNMOSIS07() ? "ON-AIR" : (isRTPMidi() || isOSC() ? "RED" : "PROGRAM");
+    statusLabel = isNMOSIS07() ? "ON-AIR" : (isRTPMidi() || isOSC() || isSACN() ? "RED" : "PROGRAM");
   } else if (snapActualType == "\"preview\"" || (isTP() && presenterCueActive) || (isP2PMode() && isPresenter() && ch1state)) {
     bgColor = TFT_GREEN;
     textColor = TFT_BLACK;
-    statusLabel = isRTPMidi() || isOSC() ? "GREEN" : "PREVIEW";
+    statusLabel = isRTPMidi() || isOSC() || isSACN() ? "GREEN" : "PREVIEW";
   } else if (snapActualType == "\"yellow\"") {
     bgColor = TFT_YELLOW;
     textColor = TFT_BLACK;
@@ -2392,6 +2814,14 @@ void renderScreen() {
     bgColor = TFT_BLUE;
     textColor = TFT_WHITE;
     statusLabel = "BLUE";
+  } else if (snapActualType == "\"purple\"") {
+    bgColor = TFT_PURPLE;
+    textColor = TFT_WHITE;
+    statusLabel = "PURPLE";
+  } else if (snapActualType == "\"orange\"") {
+    bgColor = TFT_ORANGE;
+    textColor = TFT_BLACK;
+    statusLabel = "ORANGE";
   } else if (snapActualType == "\"white\"") {
     bgColor = TFT_WHITE;
     textColor = TFT_BLACK;
@@ -2487,13 +2917,17 @@ void renderScreen() {
         if (vmix_label.length() > 0) displayName = vmix_label;
         else if (snapDeviceName.length() > 0 && snapDeviceName != "Unassigned") displayName = snapDeviceName;
         else displayName = String("vMix IN ") + String(vmix_input);
+      } else if (isSACN()) {
+        if (sacn_label.length() > 0) displayName = sacn_label;
+        else displayName = String("sACN U") + String(sacn_universe);
       }
 
+      bool showTAChat = usesTallyArbiter() && snapLastMessage.length() > 0;
       g->setTextSize(2);
       g->setTextColor(textColor, bgColor);
       int textWidth = g->textWidth(displayName.c_str());
 
-      if (isTSL31Listener() || isTSL50Listener() || isMSCRTPMidi() || isPromptside() || isVmix()) {
+      if (isTSL31Listener() || isTSL50Listener() || isMSCRTPMidi() || isPromptside() || isVmix() || isSACN()) {
         g->setTextDatum(middle_center);
         if (textWidth > 116) {
           int scrollRange = textWidth + 60;
@@ -2505,15 +2939,33 @@ void renderScreen() {
           g->drawString(displayName, 64, 52);
         }
       } else {
+        int nameY = showTAChat ? 40 : 46;
         if (textWidth > 116) {
           int scrollRange = textWidth + 60;
           int offset = (millis() / 35) % scrollRange;
           int startX = 120 - offset;
           g->setTextDatum(middle_left);
-          g->drawString(displayName, startX, 46);
+          g->drawString(displayName, startX, nameY);
         } else {
           g->setTextDatum(middle_center);
-          g->drawString(displayName, 64, 46);
+          g->drawString(displayName, 64, nameY);
+        }
+
+        // Tally Arbiter Web Client Chat Message directly below channel name, scrolling as needed
+        if (showTAChat) {
+          g->setTextSize(1);
+          int chatW = g->textWidth(snapLastMessage.c_str());
+          g->setTextColor(textColor, bgColor);
+          if (chatW > 120) {
+            int chatScrollRange = chatW + 60;
+            int chatOffset = (millis() / 35) % chatScrollRange;
+            int chatStartX = 122 - chatOffset;
+            g->setTextDatum(middle_left);
+            g->drawString(snapLastMessage, chatStartX, 57);
+          } else {
+            g->setTextDatum(middle_center);
+            g->drawString(snapLastMessage, 64, 57);
+          }
         }
       }
 
@@ -2543,6 +2995,7 @@ void renderScreen() {
       else if (operatingMode == "TSL_50") roleBadge = String("[TSL5.0 ") + tsl50_transport + "]";
       else if (operatingMode == "OSC_CueLight") roleBadge = "[OSC CUE-LX]";
       else if (operatingMode == "vMix") roleBadge = "[vMix]";
+      else if (operatingMode == "SACN") roleBadge = "[sACN DMX]";
       g->print(roleBadge);
 
       g->setCursor(68, 88);
@@ -2550,6 +3003,8 @@ void renderScreen() {
         g->print("Ch: " + promptside_channel);
       } else if (isVmix()) {
         g->print("In:" + String(vmix_input) + (vmixConnected ? " OK" : " --"));
+      } else if (isSACN()) {
+        g->print("Uni:" + String(sacn_universe));
       } else if (isMSCRTPMidi()) {
         g->print("Dev:" + String(msc_device_id));
       } else if (isETCCueSystem()) {
@@ -2590,6 +3045,14 @@ void renderScreen() {
         g->setTextColor(textColor, bgColor);
         String vmixLine = vmixConnected ? (String("vMix: ") + vmix_host) : (String("Conn ") + vmix_host);
         g->print(vmixLine.substring(0, 20));
+      } else if (isSACN()) {
+        g->setTextColor(textColor, bgColor);
+        if (sacn_source_name.length() > 0) {
+          g->print(sacn_source_name.substring(0, 20));
+        } else {
+          String chMap = String("R") + sacn_ch_red + " G" + sacn_ch_green + " Y" + sacn_ch_yellow + " B" + sacn_ch_blue + " P" + sacn_ch_purple + " O" + sacn_ch_orange;
+          g->print(chMap.substring(0, 20));
+        }
       } else if (isMSCRTPMidi()) {
         g->setTextColor(textColor, bgColor);
         g->print(String("Cmd: ") + msc_last_command + " " + msc_current_cue);
@@ -2662,7 +3125,7 @@ void renderScreen() {
       // REQUIREMENT 2: Background follows the current tally state!
       g->fillScreen(bgColor);
 
-      bool isLightBg = (bgColor == TFT_WHITE || bgColor == TFT_YELLOW || bgColor == TFT_GREEN);
+      bool isLightBg = (bgColor == TFT_WHITE || bgColor == TFT_YELLOW || bgColor == TFT_GREEN || bgColor == TFT_ORANGE);
       uint16_t bannerBg = TFT_BLACK;
       uint16_t bannerText = TFT_CYAN;
       uint16_t dTextColor = isLightBg ? TFT_BLACK : TFT_WHITE;
@@ -2745,6 +3208,11 @@ void renderScreen() {
         g->print(vmix_port);
         g->print(" I");
         g->println(vmix_input);
+      } else if (isSACN()) {
+        g->print("sACN U");
+        g->print(sacn_universe);
+        g->print(" ");
+        g->println(computeSacnMulticast(sacn_universe));
       } else {
         g->print("TA:   ");
         g->println(taSocketConnected ? "Connected" : "Disconnected");
@@ -2913,6 +3381,7 @@ void setupWebServer() {
     else if (operatingMode == "Promptside") html += F("<span class='badge badge-purple'>Promptside Cue Light</span>");
     else if (operatingMode == "MSC_RTP_MIDI") html += F("<span class='badge badge-blue'>MSC over rtpMIDI</span>");
     else if (operatingMode == "vMix") html += F("<span class='badge badge-cyan'>vMix Tally (TCP 8099)</span>");
+    else if (operatingMode == "SACN") html += F("<span class='badge badge-purple'>sACN DMX (UDP 5568)</span>");
     html += F("</p><p style='margin:4px 0;'>Network: <strong>");
     html += getNetworkModeStr();
     html += F(" (");
@@ -2929,8 +3398,20 @@ void setupWebServer() {
     html += wifiDisabledForEth ? "<span class='badge badge-blue'>OFF (PoE Link)</span>" : (wifi_keep_on_with_poe ? "<span class='badge badge-green'>Wi-Fi Dual-Active</span>" : "<span class='badge badge-purple'>Wi-Fi Active</span>");
     html += F("</strong> | Display: <strong>");
     html += screen_dimmed ? "Auto-Dimmed (10%)" : "Active";
-    html += F("</strong></p>"
-              "<p style='margin:8px 0 0 0;'><a href='/wifi' style='color:#34d399;text-decoration:none;font-weight:600;font-size:13px;margin-right:12px;'>&#128246; Wi-Fi AP Scanner &rarr;</a>"
+    html += F("</strong></p>");
+    if (usesTallyArbiter()) {
+      String msgCopy = "";
+      if (taStateMutex != NULL && xSemaphoreTake(taStateMutex, pdMS_TO_TICKS(10)) == pdTRUE) {
+        msgCopy = LastMessage;
+        xSemaphoreGive(taStateMutex);
+      } else {
+        msgCopy = LastMessage;
+      }
+      html += F("<p style='margin:6px 0 0 0;font-size:12px;color:#cbd5e1;'>Last TA Chat: <strong>");
+      html += msgCopy.length() > 0 ? msgCopy : String("(None)");
+      html += F("</strong> &nbsp;<a href='#' onclick=\"fetch('/api/ta/clear_chat',{method:'POST'}).then(()=>location.reload());return false;\" style='color:#f87171;text-decoration:none;'>Clear</a></p>");
+    }
+    html += F("<p style='margin:8px 0 0 0;'><a href='/wifi' style='color:#34d399;text-decoration:none;font-weight:600;font-size:13px;margin-right:12px;'>&#128246; Wi-Fi AP Scanner &rarr;</a>"
               "<a href='/rtpmidi' style='color:#a78bfa;text-decoration:none;font-weight:600;font-size:13px;'>&#127925; rtpMIDI &amp; MTC mDNS &rarr;</a></p>"
               "</div><div class='card'>"
               "<form action='/save' method='POST'>"
@@ -2979,10 +3460,12 @@ void setupWebServer() {
               "<option value='vMix'");
     if (operatingMode == "vMix") html += F(" selected");
     html += F(">vMix Tally (TCP API Port 8099)</option>"
-              "</select>"
-
+              "<option value='SACN'");
+    if (operatingMode == "SACN") html += F(" selected");
+    html += F(">sACN (E1.31 DMX Receiver - UDP 5568)</option>"
+              "</select>");
               // Requirement 1 & 4 & 9: Timezone & Global Peripherals
-              "<div class='section-box'>"
+    html += F("<div class='section-box'>"
               "<h2>Timezone & Global Peripherals</h2>"
               "<div class='grid-2'>"
               "<div><label>Timezone (NTP Clock)</label>"
@@ -3401,6 +3884,56 @@ void setupWebServer() {
               "<div class='hint'>Subscribes natively to vMix TCP API (SUBSCRIBE TALLY on port 8099). Red = Program (1), Green = Preview (2), Black = Off (0).</div>"
               "</div>"
 
+              // Section: sACN (E1.31 DMX) Receiver
+              "<div id='sec-sacn' class='section-box'>"
+              "<h2>sACN (E1.31 DMX) Receiver (UDP 5568)</h2>"
+              "<div class='grid-3'>"
+              "<div><label>DMX Universe (1-63999)</label><input type='number' id='sacn_uni' name='sacn_uni' min='1' max='63999' oninput='updateSacnMulticastPreview()' value='");
+    html += String(sacn_universe);
+    html += F("'></div>"
+              "<div><label>Trigger Threshold (1-255)</label><input type='number' name='sacn_thr' min='1' max='255' value='");
+    html += String(sacn_threshold);
+    html += F("'></div>"
+              "<div><label>Display Label (Optional)</label><input type='text' id='sacn_lbl' name='sacn_lbl' value='");
+    html += sacn_label;
+    html += F("' placeholder='e.g. STAGE DMX'></div></div>"
+              "<div class='hint' style='margin-top:8px;color:#c084fc;'>"
+              "Multicast Group: <strong id='sacn-mcast-preview'>");
+    html += computeSacnMulticast(sacn_universe);
+    html += F("</strong> (UDP 5568)");
+    if (sacn_source_name.length() > 0 || sacn_source_ip.length() > 0) {
+      html += F(" &bull; Last Sender: <strong>");
+      html += (sacn_source_name.length() > 0 ? sacn_source_name : String("sACN Source"));
+      if (sacn_source_ip.length() > 0) {
+        html += F(" (");
+        html += sacn_source_ip;
+        html += F(")");
+      }
+      html += F("</strong>");
+    }
+    html += F("</div>"
+              "<div class='grid-3' style='margin-top:8px;'>"
+              "<div><label>Red Ch (0=Off, 1-512)</label><input type='number' name='sacn_red' min='0' max='512' value='");
+    html += String(sacn_ch_red);
+    html += F("'></div>"
+              "<div><label>Green Ch (0=Off, 1-512)</label><input type='number' name='sacn_green' min='0' max='512' value='");
+    html += String(sacn_ch_green);
+    html += F("'></div>"
+              "<div><label>Yellow Ch (0=Off, 1-512)</label><input type='number' name='sacn_yellow' min='0' max='512' value='");
+    html += String(sacn_ch_yellow);
+    html += F("'></div>"
+              "<div><label>Blue Ch (0=Off, 1-512)</label><input type='number' name='sacn_blue' min='0' max='512' value='");
+    html += String(sacn_ch_blue);
+    html += F("'></div>"
+              "<div><label>Purple Ch (0=Off, 1-512)</label><input type='number' name='sacn_purple' min='0' max='512' value='");
+    html += String(sacn_ch_purple);
+    html += F("'></div>"
+              "<div><label>Orange Ch (0=Off, 1-512)</label><input type='number' name='sacn_orange' min='0' max='512' value='");
+    html += String(sacn_ch_orange);
+    html += F("'></div></div>"
+              "<div class='hint'>Receives E1.31 Multicast (239.255.Hi.Lo) or Unicast on UDP 5568. Priority: Red &gt; Green &gt; Yellow &gt; Blue &gt; Purple &gt; Orange.</div>"
+              "</div>"
+
               "<button type='submit' class='btn-save'>Save Settings & Apply</button>"
               "</form></div>"
 
@@ -3412,6 +3945,14 @@ void setupWebServer() {
               "<div id='peers-list' style='margin-top:12px;'></div>"
               "</div>"
 
+              // Art-Net & E1.31 sACN Console Discovery Card (Visible in SACN mode)
+              "<div id='sec-sacn-scan' class='card'>"
+              "<h2>Lighting Console Discovery (Art-Net + E1.31 sACN)</h2>"
+              "<p style='font-size:13px;color:#94a3b8;margin:0 0 10px 0;'>Broadcasts Art-Net <code>ArtPoll</code> (UDP 6454) to locate console IPs &amp; Port-Addresses (mapped PA+1 &rarr; sACN Universe &amp; <code>239.255.Hi.Lo</code>) and joins ANSI E1.31 Universe Discovery (<code>239.255.250.214:5568</code>).</p>"
+              "<button type='button' class='btn-scan' onclick='scanSacnConsoles()'>Scan Consoles (Art-Net + sACN)</button>"
+              "<div id='sacn-consoles-list' style='margin-top:12px;'></div>"
+              "</div>"
+
               "<script>"
               "function toggleIPFields(){"
               "  var isDhcp = document.getElementById('ip_dhcp').value === '1';"
@@ -3420,6 +3961,13 @@ void setupWebServer() {
               "function toggleCustomTZ(){"
               "  var isCustom = document.getElementById('tz-select').value === 'Custom';"
               "  document.getElementById('tz-custom').style.display = isCustom ? 'block' : 'none';"
+              "}"
+              "function updateSacnMulticastPreview(){"
+              "  var el = document.getElementById('sacn_uni');"
+              "  var pv = document.getElementById('sacn-mcast-preview');"
+              "  if(!el || !pv) return;"
+              "  var u = Math.max(1, Math.min(63999, parseInt(el.value, 10) || 1));"
+              "  pv.textContent = '239.255.' + ((u >> 8) & 255) + '.' + (u & 255);"
               "}"
               "function updateModeUI(){"
               "  var m = document.getElementById('mode-select').value;"
@@ -3437,9 +3985,66 @@ void setupWebServer() {
               "  document.getElementById('sec-tsl50').style.display = (m==='TSL_50') ? 'block' : 'none';"
               "  document.getElementById('sec-osccue').style.display = (m==='OSC_CueLight') ? 'block' : 'none';"
               "  document.getElementById('sec-vmix').style.display = (m==='vMix') ? 'block' : 'none';"
+              "  document.getElementById('sec-sacn').style.display = (m==='SACN') ? 'block' : 'none';"
+              "  document.getElementById('sec-sacn-scan').style.display = (m==='SACN') ? 'block' : 'none';"
               "}"
               "updateModeUI();"
               "toggleCustomTZ();"
+              "async function scanSacnConsoles(){"
+              "  const list = document.getElementById('sacn-consoles-list');"
+              "  list.innerHTML = '<p style=\"color:#c084fc;font-size:13px;\">Broadcasting ArtPoll (UDP 6454) &amp; listening on E1.31 Discovery (239.255.250.214:5568)...</p>';"
+              "  try {"
+              "    await fetch('/api/sacn/discover?start=1');"
+              "    let data = null;"
+              "    for (let i = 0; i < 8; i++) {"
+              "      await new Promise(r => setTimeout(r, 450));"
+              "      const res = await fetch('/api/sacn/discover');"
+              "      data = await res.json();"
+              "      if (data && !data.scanning) break;"
+              "    }"
+              "    const consoles = (data && data.consoles) ? data.consoles : [];"
+              "    if (!consoles.length) {"
+              "      list.innerHTML = '<p style=\"color:#94a3b8;font-size:13px;\">No consoles answered ArtPoll or E1.31 Universe Discovery. Verify console sACN/Art-Net output is enabled on this VLAN.</p>';"
+              "      return;"
+              "    }"
+              "    let out = '';"
+              "    consoles.forEach(c => {"
+              "      const isArt = c.protocol === 'Art-Net';"
+              "      const badge = isArt ? 'background:#78350f;color:#fde68a;border:1px solid #d97706;' : 'background:#581c87;color:#e9d5ff;border:1px solid #9333ea;';"
+              "      let uniBtns = '';"
+              "      (c.universes || []).forEach(u => {"
+              "        uniBtns += `<button type=\"button\" class=\"btn-pair\" style=\"margin:4px 6px 0 0;\" onclick=\"selectSacnUniverse(${u.universe})\">Use Uni ${u.universe} (${u.multicastIp})</button>`;"
+              "      });"
+              "      const paInfo = (isArt && c.artnetPortAddr >= 0) ? ` | Art-Net PA ${c.artnetPortAddr} (&rarr; +1 sACN)` : '';"
+              "      out += `<div class=\"peer-item\" style=\"flex-direction:column;align-items:flex-start;gap:6px;\">"
+              "        <div class=\"peer-info\">"
+              "          <div class=\"peer-name\">${c.name} <span class=\"badge\" style=\"${badge}\">${c.protocol}</span></div>"
+              "          <div class=\"peer-sub\">Console IP: ${c.ip} | UDP Port: ${c.port}${paInfo}</div>"
+              "        </div>"
+              "        <div>${uniBtns}</div>"
+              "      </div>`;"
+              "    });"
+              "    list.innerHTML = out;"
+              "  } catch(e) {"
+              "    list.innerHTML = '<p style=\"color:#ef4444;font-size:13px;\">Console scan failed: ' + e.message + '</p>';"
+              "  }"
+              "}"
+              "async function selectSacnUniverse(uni){"
+              "  const inp = document.getElementById('sacn_uni');"
+              "  if(inp) inp.value = uni;"
+              "  updateSacnMulticastPreview();"
+              "  const fd = new FormData();"
+              "  fd.append('universe', String(uni));"
+              "  const res = await fetch('/api/sacn/select', { method: 'POST', body: fd });"
+              "  const j = await res.json();"
+              "  const list = document.getElementById('sacn-consoles-list');"
+              "  if(j && j.success && list){"
+              "    const note = document.createElement('p');"
+              "    note.style.cssText = 'color:#34d399;font-size:12px;margin-top:8px;';"
+              "    note.textContent = 'Joined sACN Universe ' + j.universe + ' multicast ' + j.multicastIp + ' (saved to NVS)!';"
+              "    list.prepend(note);"
+              "  }"
+              "}"
               "async function scanPeers(){"
               "  const list = document.getElementById('peers-list');"
               "  list.innerHTML = '<p style=\"color:#38bdf8;font-size:13px;\">Scanning network for _cuelx-tally._udp services...</p>';"
@@ -3523,6 +4128,20 @@ void setupWebServer() {
     obj["isTSL50"] = isTSL50Listener();
     obj["isOSCCueLight"] = isOSCCueLight();
     obj["isVmix"] = isVmix();
+    obj["isSACN"] = isSACN();
+    obj["sacnPort"] = sacn_port;
+    obj["sacnUniverse"] = sacn_universe;
+    obj["sacnMulticastIp"] = computeSacnMulticast(sacn_universe);
+    obj["sacnThreshold"] = sacn_threshold;
+    obj["sacnLabel"] = sacn_label;
+    obj["sacnSource"] = sacn_source_name;
+    obj["sacnSourceIp"] = sacn_source_ip;
+    obj["sacnChRed"] = sacn_ch_red;
+    obj["sacnChGreen"] = sacn_ch_green;
+    obj["sacnChYellow"] = sacn_ch_yellow;
+    obj["sacnChBlue"] = sacn_ch_blue;
+    obj["sacnChPurple"] = sacn_ch_purple;
+    obj["sacnChOrange"] = sacn_ch_orange;
     obj["vmixHost"] = vmix_host;
     obj["vmixPort"] = vmix_port;
     obj["vmixInput"] = vmix_input;
@@ -3585,12 +4204,14 @@ void setupWebServer() {
       obj["deviceName"] = DeviceName;
       obj["actualType"] = actualType;
       obj["actualColor"] = actualColor;
+      obj["lastMessage"] = LastMessage;
       xSemaphoreGive(taStateMutex);
     } else {
       obj["deviceId"] = DeviceId;
       obj["deviceName"] = DeviceName;
       obj["actualType"] = actualType;
       obj["actualColor"] = actualColor;
+      obj["lastMessage"] = LastMessage;
     }
     obj["doubleBuffer"] = doubleBufferEnabled;
     obj["wifiSsid"] = wifi_ssid;
@@ -3609,6 +4230,18 @@ void setupWebServer() {
     obj["mode"] = isEthernetActive() ? "ETH" : "WIFI";
     obj["ip"] = getNetworkIPStr();
     request->send(200, "application/json", JSON.stringify(obj));
+  });
+
+  // REST API: POST /api/ta/clear_chat - Clear displayed Tally Arbiter chat message
+  server.on("/api/ta/clear_chat", HTTP_POST, [](AsyncWebServerRequest *request) {
+    if (taStateMutex != NULL && xSemaphoreTake(taStateMutex, pdMS_TO_TICKS(10)) == pdTRUE) {
+      LastMessage = "";
+      xSemaphoreGive(taStateMutex);
+    } else {
+      LastMessage = "";
+    }
+    tallyStateChanged = true;
+    request->send(200, "application/json", "{\"success\":true}");
   });
 
   // REST API: GET /api/env - AtomENV Sensor cached reading (Requirement 9)
@@ -4150,6 +4783,82 @@ void setupWebServer() {
     request->send(200, "application/json", JSON.stringify(res));
   });
 
+  // REST API: GET /api/sacn/discover - Non-blocking Art-Net ArtPoll (6454) + E1.31 Universe Discovery (239.255.250.214:5568)
+  server.on("/api/sacn/discover", HTTP_GET, [](AsyncWebServerRequest *request) {
+    if (request->hasParam("start") && request->getParam("start")->value() == "1") {
+      if (!sacnArtnetScanActive && !sacnArtnetScanRequested) {
+        discoveredConsoleCount = 0;
+        sacnArtnetScanRequested = true;
+      }
+      JSONVar initRes;
+      initRes["scanning"] = true;
+      initRes["currentUniverse"] = sacn_universe;
+      initRes["currentMulticastIp"] = computeSacnMulticast(sacn_universe);
+      initRes["consoles"] = JSON.parse("[]");
+      request->send(200, "application/json", JSON.stringify(initRes));
+      return;
+    }
+
+    JSONVar res;
+    res["scanning"] = (sacnArtnetScanActive || sacnArtnetScanRequested);
+    res["currentUniverse"] = sacn_universe;
+    res["currentMulticastIp"] = computeSacnMulticast(sacn_universe);
+    res["lastSourceIp"] = sacn_source_ip;
+    res["lastSourceName"] = sacn_source_name;
+    JSONVar arr = JSON.parse("[]");
+    if (!sacnArtnetScanActive && !sacnArtnetScanRequested) {
+      for (int i = 0; i < discoveredConsoleCount; i++) {
+        JSONVar c;
+        c["protocol"] = discoveredConsoles[i].protocol;
+        c["name"] = discoveredConsoles[i].name;
+        c["ip"] = discoveredConsoles[i].ip;
+        c["port"] = (int)discoveredConsoles[i].port;
+        c["artnetPortAddr"] = discoveredConsoles[i].artnetPortAddr;
+        JSONVar uArr = JSON.parse("[]");
+        for (int j = 0; j < discoveredConsoles[i].universeCount; j++) {
+          JSONVar uObj;
+          uObj["universe"] = discoveredConsoles[i].universes[j];
+          uObj["multicastIp"] = computeSacnMulticast(discoveredConsoles[i].universes[j]);
+          uArr[uArr.length()] = uObj;
+        }
+        c["universes"] = uArr;
+        arr[arr.length()] = c;
+      }
+    }
+    res["consoles"] = arr;
+    request->send(200, "application/json", JSON.stringify(res));
+  });
+
+  // REST API: POST /api/sacn/select - Persist selected Universe & rebind E1.31 multicast safely on Core 1
+  server.on("/api/sacn/select", HTTP_POST, [](AsyncWebServerRequest *request) {
+    if (request->hasParam("universe", true)) {
+      sacn_universe = constrain(request->getParam("universe", true)->value().toInt(), 1, 63999);
+    }
+    if (request->hasParam("label", true)) {
+      sacn_label = request->getParam("label", true)->value();
+    }
+
+    preferences.begin("tally-arbiter", false);
+    preferences.putInt("sacnUni", sacn_universe);
+    if (request->hasParam("label", true)) {
+      preferences.putString("sacnLbl", sacn_label);
+    }
+    preferences.end();
+
+    // Rebind active E1.31 multicast listener safely on Core 1
+    needApplySavedConfig = true;
+    savedConfigTimestampMs = millis();
+
+    String mcast = computeSacnMulticast(sacn_universe);
+    logger(String("[sACN] Selected Universe ") + String(sacn_universe) + " (" + mcast + ")", "info");
+
+    JSONVar res;
+    res["success"] = true;
+    res["universe"] = sacn_universe;
+    res["multicastIp"] = mcast;
+    request->send(200, "application/json", JSON.stringify(res));
+  });
+
   // Form Save
   server.on("/save", HTTP_POST, [](AsyncWebServerRequest *request) {
     if (request->hasParam("mode", true)) {
@@ -4320,6 +5029,35 @@ void setupWebServer() {
       vmix_btn_action = request->getParam("vmix_btn", true)->value().toInt();
     }
 
+    // sACN (E1.31 DMX) settings
+    if (request->hasParam("sacn_uni", true)) {
+      sacn_universe = constrain(request->getParam("sacn_uni", true)->value().toInt(), 1, 63999);
+    }
+    if (request->hasParam("sacn_thr", true)) {
+      sacn_threshold = constrain(request->getParam("sacn_thr", true)->value().toInt(), 1, 255);
+    }
+    if (request->hasParam("sacn_lbl", true)) {
+      sacn_label = request->getParam("sacn_lbl", true)->value();
+    }
+    if (request->hasParam("sacn_red", true)) {
+      sacn_ch_red = constrain(request->getParam("sacn_red", true)->value().toInt(), 0, 512);
+    }
+    if (request->hasParam("sacn_green", true)) {
+      sacn_ch_green = constrain(request->getParam("sacn_green", true)->value().toInt(), 0, 512);
+    }
+    if (request->hasParam("sacn_yellow", true)) {
+      sacn_ch_yellow = constrain(request->getParam("sacn_yellow", true)->value().toInt(), 0, 512);
+    }
+    if (request->hasParam("sacn_blue", true)) {
+      sacn_ch_blue = constrain(request->getParam("sacn_blue", true)->value().toInt(), 0, 512);
+    }
+    if (request->hasParam("sacn_purple", true)) {
+      sacn_ch_purple = constrain(request->getParam("sacn_purple", true)->value().toInt(), 0, 512);
+    }
+    if (request->hasParam("sacn_orange", true)) {
+      sacn_ch_orange = constrain(request->getParam("sacn_orange", true)->value().toInt(), 0, 512);
+    }
+
     // rtpMIDI settings
     if (request->hasParam("midi_port", true)) {
       rtpmidi_port = request->getParam("midi_port", true)->value().toInt();
@@ -4463,6 +5201,15 @@ void setupWebServer() {
     preferences.putInt("vmixInput", vmix_input);
     preferences.putString("vmixLbl", vmix_label);
     preferences.putInt("vmixBtn", vmix_btn_action);
+    preferences.putInt("sacnUni", sacn_universe);
+    preferences.putInt("sacnThr", sacn_threshold);
+    preferences.putString("sacnLbl", sacn_label);
+    preferences.putInt("sacnRed", sacn_ch_red);
+    preferences.putInt("sacnGreen", sacn_ch_green);
+    preferences.putInt("sacnYellow", sacn_ch_yellow);
+    preferences.putInt("sacnBlue", sacn_ch_blue);
+    preferences.putInt("sacnPurple", sacn_ch_purple);
+    preferences.putInt("sacnOrange", sacn_ch_orange);
     preferences.end();
 
     // 1. Send HTTP 200 response FIRST before any IP/mDNS/socket changes so browser never sees ERR_CONNECTION_RESET
@@ -4614,6 +5361,15 @@ void setup() {
   if (preferences.isKey("mtcMdns")) mtc_mdns_enabled = preferences.getBool("mtcMdns", true);
   if (preferences.getString("mtcPeerHost").length() > 0) mtc_peer_host = preferences.getString("mtcPeerHost");
   if (preferences.isKey("mtcPeerPort")) mtc_peer_port = preferences.getInt("mtcPeerPort", 5004);
+  if (preferences.isKey("sacnUni")) sacn_universe = constrain(preferences.getInt("sacnUni", 1), 1, 63999);
+  if (preferences.isKey("sacnThr")) sacn_threshold = constrain(preferences.getInt("sacnThr", 128), 1, 255);
+  if (preferences.getString("sacnLbl").length() > 0) sacn_label = preferences.getString("sacnLbl");
+  if (preferences.isKey("sacnRed")) sacn_ch_red = constrain(preferences.getInt("sacnRed", 1), 0, 512);
+  if (preferences.isKey("sacnGreen")) sacn_ch_green = constrain(preferences.getInt("sacnGreen", 2), 0, 512);
+  if (preferences.isKey("sacnYellow")) sacn_ch_yellow = constrain(preferences.getInt("sacnYellow", 3), 0, 512);
+  if (preferences.isKey("sacnBlue")) sacn_ch_blue = constrain(preferences.getInt("sacnBlue", 4), 0, 512);
+  if (preferences.isKey("sacnPurple")) sacn_ch_purple = constrain(preferences.getInt("sacnPurple", 5), 0, 512);
+  if (preferences.isKey("sacnOrange")) sacn_ch_orange = constrain(preferences.getInt("sacnOrange", 6), 0, 512);
   preferences.end();
 
   // Apply Timezone & Power Management Configuration
@@ -4664,9 +5420,7 @@ void setup() {
         needNetworkServicesInit = true;
         ethPrecedenceCheckDue = true;
         {
-          uint16_t listenPort = getActiveListenPort();
-          udp.stop();
-          udpStarted = udp.begin(listenPort);
+          udpStarted = startActiveUdpListener();
           if (isNMOSIS07() && nmos_auto_discover) {
             needNmosDiscovery = true;
           }
@@ -4723,9 +5477,7 @@ void setup() {
       networkConnected = true;
       needNetworkServicesInit = true;
       logger("[Network] Connected! IP: " + getNetworkIPStr(), "info");
-      uint16_t listenPort = getActiveListenPort();
-      udp.stop();
-      udpStarted = udp.begin(listenPort);
+      udpStarted = startActiveUdpListener();
       if (isNMOSIS07() && nmos_auto_discover) {
         needNmosDiscovery = true;
       }
@@ -4821,8 +5573,13 @@ void loop() {
     }
 
     if (networkConnected) {
-      udp.stop();
-      udpStarted = udp.begin(getActiveListenPort());
+      if (sacnArtnetScanActive) {
+        artnetScanUdp.stop();
+        sacnDiscUdp.stop();
+        sacnArtnetScanActive = false;
+        sacnWasListeningBeforeScan = false;
+      }
+      udpStarted = startActiveUdpListener();
       startMidiReceivers();
       connectConfiguredMidiPeers();
       if (isNMOSIS07() && nmos_auto_discover) needNmosDiscovery = true;
@@ -4863,13 +5620,19 @@ void loop() {
     }
   }
 
+  if (newTaChatWake) {
+    newTaChatWake = false;
+    wakeDisplayFromDim();
+  }
+
   // 0.5 Power & Thermal Management: Auto-dim display when idle in Standby / Off
   if (screen_dim_timeout_sec > 0) {
     bool isLiveOnAir = (actualType == "\"program\"" || actualType == "\"preview\"" || (isTP() && presenterCueActive) ||
                         (isP2PMode() && isPresenter() && ch1state) ||
                         cuesystem_ack_active || promptside_state == "go" || msc_state == "go" ||
                         midi_active_red || osc_active_red || nmos_program_active || osccue_state == "go" ||
-                        (isVmix() && vmix_tally_val > 0));
+                        (isVmix() && vmix_tally_val > 0) ||
+                        (isSACN() && (sacn_active_red || sacn_active_green || sacn_active_yellow || sacn_active_blue || sacn_active_purple || sacn_active_orange)));
     if (isLiveOnAir) {
       last_user_or_tally_act = millis();
       if (screen_dimmed) {
@@ -4882,10 +5645,19 @@ void loop() {
     }
   }
 
-  // 1. Process incoming packets with sub-millisecond latency (TSL 3.1 UDP, ETC, NMOS, rtpMIDI, MTC, OSC, Promptside, MSC)
+  // 1. Process incoming packets with sub-millisecond latency (TSL 3.1 UDP, ETC, NMOS, rtpMIDI, MTC, OSC, Promptside, MSC, sACN)
   processIncomingTSL();
   processTallyMidiReceivers();
   processMtcMidiReceivers();
+
+  // 1.2 Process on-demand Art-Net ArtPoll & ANSI E1.31 Universe Discovery (Core 1 safe)
+  if (sacnArtnetScanRequested) {
+    sacnArtnetScanRequested = false;
+    startSacnArtnetScan();
+  }
+  if (sacnArtnetScanActive) {
+    processSacnArtnetScan();
+  }
 
   // 1.5 P2P Heartbeat & Peer Loss Fault Detection (Requirement 7)
   handleP2PHeartbeatCheck();
@@ -4957,7 +5729,8 @@ void loop() {
                     (isP2PMode() && p2p_disconnected_state);
   bool isTicker = (isOSC() && osc_custom_message.length() > 9) ||
                   ((isTSL31Listener() || isTSL50Listener()) && (isTSL31Listener() ? tsl31_name : tsl50_name).length() > 9) ||
-                  (isPromptside() && promptside_cue_text.length() > 9);
+                  (isPromptside() && promptside_cue_text.length() > 9) ||
+                  (usesTallyArbiter() && LastMessage.length() > 19);
 
   if (isFlashing) {
     if (millis() - lastFlashTickerTime >= 200) {
@@ -5023,8 +5796,8 @@ void loop() {
       osc_active_red = !osc_active_red;
       evaluateOSCState();
       renderScreen();
-    } else if (isTSL31Listener() || isTSL50Listener()) {
-      logger("[Button] TSL Listener Info toggle pressed", "info");
+    } else if (isTSL31Listener() || isTSL50Listener() || isSACN()) {
+      logger("[Button] Listener Info toggle pressed", "info");
       currentScreen = (currentScreen == 0) ? 1 : 0;
       renderScreen();
     } else if (isVmix()) {
@@ -5357,7 +6130,7 @@ void socket_event(socketIOmessageType_t type, uint8_t *payload, size_t length) {
       }
       if (eventType == "reassign")    socket_Reassign(eventContent);
       if (eventType == "flash")       socket_Flash();
-      if (eventType == "messaging")   socket_Messaging(eventContent);
+      if (eventType == "messaging" || eventType == "chat") socket_Messaging(eventContent);
 
       if (eventType == "deviceId") {
         if (taStateMutex != NULL) xSemaphoreTake(taStateMutex, portMAX_DELAY);
@@ -5427,15 +6200,59 @@ void socket_Reassign(String payload) {
 }
 
 void socket_Messaging(String payload) {
-  int typeQuoteIndex = payload.indexOf(',');
-  String messageType = payload.substring(0, typeQuoteIndex);
-  messageType.replace("\"", "");
-  int messageQuoteIndex = payload.lastIndexOf(',');
-  String message = payload.substring(messageQuoteIndex + 1);
-  message.replace("\"", "");
+  String messageType = "";
+  String message = "";
+  String trimmed = payload;
+  trimmed.trim();
+
+  // Parse as JSON array so commas or escaped quotes inside chat messages stay intact
+  JSONVar arr = JSON.parse(String("[") + trimmed + "]");
+  if (JSON.typeof(arr) == "array" && arr.length() > 0) {
+    if (JSON.typeof(arr[0]) == "object") {
+      if (arr[0].hasOwnProperty("type")) messageType = (const char*)arr[0]["type"];
+      if (arr[0].hasOwnProperty("message")) message = (const char*)arr[0]["message"];
+      else if (arr[0].hasOwnProperty("text")) message = (const char*)arr[0]["text"];
+    } else {
+      messageType = (JSON.typeof(arr[0]) == "string") ? String((const char*)arr[0]) : JSON.stringify(arr[0]);
+      if (arr.length() >= 3) {
+        message = (JSON.typeof(arr[2]) == "string") ? String((const char*)arr[2]) : JSON.stringify(arr[2]);
+      } else if (arr.length() == 2) {
+        message = (JSON.typeof(arr[1]) == "string") ? String((const char*)arr[1]) : JSON.stringify(arr[1]);
+      }
+    }
+  }
+
+  // Fallback string slice if JSON.parse failed
+  if (message.length() == 0 && trimmed.length() > 0) {
+    int firstComma = trimmed.indexOf(',');
+    if (firstComma > 0) {
+      messageType = trimmed.substring(0, firstComma);
+      messageType.replace("\"", "");
+      message = trimmed.substring(firstComma + 1);
+      int secondComma = message.indexOf(',');
+      if (secondComma >= 0) message = message.substring(secondComma + 1);
+      message.trim();
+      if (message.startsWith("\"") && message.endsWith("\"") && message.length() >= 2) {
+        message = message.substring(1, message.length() - 1);
+      }
+    } else {
+      message = trimmed;
+      message.replace("\"", "");
+    }
+  }
+
+  messageType.trim();
+  message.trim();
+  String formatted = (messageType.length() > 0 && messageType != "server" && message.length() > 0)
+                       ? (messageType + ": " + message)
+                       : message;
+
   if (taStateMutex != NULL) xSemaphoreTake(taStateMutex, portMAX_DELAY);
-  LastMessage = messageType + ": " + message;
+  LastMessage = formatted;
   if (taStateMutex != NULL) xSemaphoreGive(taStateMutex);
+
+  logger(String("[TallyArbiter Chat] ") + (formatted.length() > 0 ? formatted : "(cleared)"), "info");
+  newTaChatWake = true;
   evaluateMode();
 }
 

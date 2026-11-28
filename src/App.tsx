@@ -170,6 +170,25 @@ export default function App() {
     vmixLabel: 'CAM 1',
     vmixBtnAction: 0,
     vmixTallyState: 0,
+    sacnUniverse: 1,
+    sacnThreshold: 128,
+    sacnLabel: '',
+    sacnSourceName: '',
+    sacnChRed: 1,
+    sacnChGreen: 2,
+    sacnChYellow: 3,
+    sacnChBlue: 4,
+    sacnChPurple: 5,
+    sacnChOrange: 6,
+    sacnLevels: {
+      red: 0,
+      green: 0,
+      yellow: 0,
+      blue: 0,
+      purple: 0,
+      orange: 0
+    },
+    taChatMessage: '',
     imuRotation: 0
   });
 
@@ -548,7 +567,7 @@ export default function App() {
             <BookOpen className="w-3.5 h-3.5 text-sky-400" />
             <span>User Manual &amp; Docs</span>
             <span className="px-1.5 py-0.2 rounded text-[10px] font-bold bg-sky-950 text-sky-300 border border-sky-800">
-              14 Modes
+              15 Modes
             </span>
           </button>
         </div>

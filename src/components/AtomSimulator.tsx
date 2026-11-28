@@ -34,7 +34,7 @@ export interface SimulatorState {
   taPort: string;
   tslPort: string;
   flashActive: boolean;
-  operatingMode: 'TP' | 'Presenter' | 'TP_P2P' | 'Presenter_P2P' | 'ETC_CueSystem' | 'NMOS_IS07' | 'RTP_MIDI' | 'OSC' | 'TSL_31' | 'TSL_50' | 'OSC_CueLight' | 'Promptside' | 'MSC_RTP_MIDI' | 'vMix';
+  operatingMode: 'TP' | 'Presenter' | 'TP_P2P' | 'Presenter_P2P' | 'ETC_CueSystem' | 'NMOS_IS07' | 'RTP_MIDI' | 'OSC' | 'TSL_31' | 'TSL_50' | 'OSC_CueLight' | 'Promptside' | 'MSC_RTP_MIDI' | 'vMix' | 'SACN';
   pairingGroup: string;
   pairedTargetIP: string;
   pairedTargetName: string;
@@ -171,6 +171,27 @@ export interface SimulatorState {
   vmixLabel: string;
   vmixBtnAction: number; // 0 = Diagnostics Screen, 1 = PreviewInput, 2 = ActiveInput
   vmixTallyState: 0 | 1 | 2; // 0 = Off, 1 = Program (Red), 2 = Preview (Green)
+  // sACN (E1.31 DMX) Receiver Mode
+  sacnUniverse: number;
+  sacnThreshold: number;
+  sacnLabel: string;
+  sacnSourceName: string;
+  sacnChRed: number;
+  sacnChGreen: number;
+  sacnChYellow: number;
+  sacnChBlue: number;
+  sacnChPurple: number;
+  sacnChOrange: number;
+  sacnLevels: {
+    red: number;
+    green: number;
+    yellow: number;
+    blue: number;
+    purple: number;
+    orange: number;
+  };
+  // Tally Arbiter Web Client Chat Message
+  taChatMessage: string;
   // IMU 6-Axis Screen Auto-Rotation
   imuRotation: 0 | 90 | 180 | 270;
 }
@@ -391,6 +412,31 @@ export const AtomSimulator: React.FC<AtomSimulatorProps> = ({
       return { bg: 'bg-neutral-950', text: 'text-white', isDark: true, label: 'STANDBY' };
     }
 
+    // 4.9 sACN (E1.31 DMX) Receiver: Red > Green > Yellow > Blue > Purple > Orange > Off
+    if (state.operatingMode === 'SACN') {
+      const thr = Math.max(1, Math.min(255, state.sacnThreshold || 128));
+      const lv = state.sacnLevels;
+      if (state.sacnChRed > 0 && lv.red >= thr) {
+        return { bg: 'bg-red-600', text: 'text-white', isDark: true, label: 'RED' };
+      }
+      if (state.sacnChGreen > 0 && lv.green >= thr) {
+        return { bg: 'bg-emerald-500', text: 'text-black', isDark: false, label: 'GREEN' };
+      }
+      if (state.sacnChYellow > 0 && lv.yellow >= thr) {
+        return { bg: 'bg-yellow-400', text: 'text-black', isDark: false, label: 'YELLOW' };
+      }
+      if (state.sacnChBlue > 0 && lv.blue >= thr) {
+        return { bg: 'bg-blue-600', text: 'text-white', isDark: true, label: 'BLUE' };
+      }
+      if (state.sacnChPurple > 0 && lv.purple >= thr) {
+        return { bg: 'bg-purple-600', text: 'text-white', isDark: true, label: 'PURPLE' };
+      }
+      if (state.sacnChOrange > 0 && lv.orange >= thr) {
+        return { bg: 'bg-orange-500', text: 'text-black', isDark: false, label: 'ORANGE' };
+      }
+      return { bg: 'bg-neutral-950', text: 'text-white', isDark: true, label: 'OFF' };
+    }
+
     // 5. Standard TSL / Tally Arbiter / P2P / TSL 3.1 & 5.0 Listener Modes
     if ((state.operatingMode === 'TP' || state.operatingMode === 'TP_P2P') && state.presenterCueActive && state.tallyState !== 'program') {
       return { bg: 'bg-emerald-500', text: 'text-black', isDark: false, label: 'PREVIEW' };
@@ -487,6 +533,9 @@ export const AtomSimulator: React.FC<AtomSimulatorProps> = ({
             onSendTslPacket(prev.vmixInput, prev.vmixBtnAction === 2);
             return { ...prev, vmixTallyState: prev.vmixBtnAction === 2 ? 1 : 2 };
           }
+          if (prev.operatingMode === 'SACN') {
+            return { ...prev, currentScreen: prev.currentScreen === 0 ? 1 : 0 };
+          }
           const nextCue = !prev.isCueActive;
           onSendTslPacket(1, nextCue);
           if (prev.operatingMode === 'TP_P2P') {
@@ -539,6 +588,9 @@ export const AtomSimulator: React.FC<AtomSimulatorProps> = ({
     if (state.operatingMode === 'vMix') {
       return state.vmixLabel || state.deviceName || `vMix IN ${state.vmixInput}`;
     }
+    if (state.operatingMode === 'SACN') {
+      return state.sacnLabel.trim() || `sACN U${state.sacnUniverse}`;
+    }
     if (state.operatingMode === 'TSL_31') {
       return state.tsl31Name || 'CAM 1';
     }
@@ -577,6 +629,8 @@ export const AtomSimulator: React.FC<AtomSimulatorProps> = ({
               activeColor.bg === 'bg-red-600' ? 'bg-red-500' :
               activeColor.bg === 'bg-emerald-500' ? 'bg-emerald-500' :
               activeColor.bg === 'bg-yellow-400' || activeColor.bg === 'bg-amber-500' ? 'bg-yellow-500' :
+              activeColor.bg === 'bg-orange-500' ? 'bg-orange-500' :
+              activeColor.bg === 'bg-purple-600' ? 'bg-purple-500' :
               activeColor.bg === 'bg-blue-600' ? 'bg-blue-500' :
               activeColor.bg === 'bg-white' ? 'bg-neutral-200' : 'bg-neutral-800'
             }`}
@@ -695,6 +749,19 @@ export const AtomSimulator: React.FC<AtomSimulatorProps> = ({
                             {displayName}
                           </div>
                         )}
+                        {(state.operatingMode === 'TP' || state.operatingMode === 'Presenter') && state.taChatMessage.trim().length > 0 && (
+                          state.taChatMessage.trim().length > 19 ? (
+                            <div className="w-full overflow-hidden whitespace-nowrap mt-0.5">
+                              <div className="inline-block animate-marquee text-[9px] font-bold tracking-wide px-1">
+                                {state.taChatMessage.trim()} &nbsp; &bull; &nbsp; {state.taChatMessage.trim()}
+                              </div>
+                            </div>
+                          ) : (
+                            <div className="text-[9px] font-bold tracking-wide truncate px-1 mt-0.5">
+                              {state.taChatMessage.trim()}
+                            </div>
+                          )
+                        )}
                         <div className="inline-block mt-0.5 px-2.5 py-0.5 rounded text-[9px] font-bold uppercase tracking-wider border border-current/40 bg-current/15 shadow-sm">
                           {getStatusLabel()}
                         </div>
@@ -738,6 +805,7 @@ export const AtomSimulator: React.FC<AtomSimulatorProps> = ({
                             {state.operatingMode === 'Promptside' && '[PROMPTSIDE]'}
                             {state.operatingMode === 'MSC_RTP_MIDI' && '[MSC rtpMIDI]'}
                             {state.operatingMode === 'vMix' && '[vMix]'}
+                            {state.operatingMode === 'SACN' && '[sACN DMX]'}
                           </span>
                           <span className="opacity-90 font-normal">
                             {state.operatingMode === 'ETC_CueSystem'
@@ -760,6 +828,8 @@ export const AtomSimulator: React.FC<AtomSimulatorProps> = ({
                               ? `Port ${state.mscPort}`
                               : state.operatingMode === 'vMix'
                               ? `In:${state.vmixInput} OK`
+                              : state.operatingMode === 'SACN'
+                              ? `Uni:${state.sacnUniverse}`
                               : state.operatingMode.includes('P2P')
                               ? `Grp: ${state.pairingGroup.slice(0, 6)}`
                               : (state.networkMode === 'ETH' ? 'TA: ONLINE' : 'TA: OFFLINE')}
@@ -786,6 +856,8 @@ export const AtomSimulator: React.FC<AtomSimulatorProps> = ({
                               ? 'Dev ID:'
                               : state.operatingMode === 'vMix'
                               ? 'vMix TCP:'
+                              : state.operatingMode === 'SACN'
+                              ? (state.sacnSourceName || `R${state.sacnChRed} G${state.sacnChGreen} Y${state.sacnChYellow}`)
                               : (state.operatingMode === 'Presenter' || state.operatingMode === 'Presenter_P2P')
                               ? 'Cue(PVW):'
                               : 'Return(PRG):'}
@@ -803,6 +875,8 @@ export const AtomSimulator: React.FC<AtomSimulatorProps> = ({
                               ? 'bg-blue-950 text-blue-300 border border-blue-600'
                               : state.operatingMode === 'vMix'
                               ? (state.vmixTallyState === 1 ? 'bg-red-950 text-red-200 border border-red-500' : state.vmixTallyState === 2 ? 'bg-emerald-950 text-emerald-200 border border-emerald-500' : 'opacity-70')
+                              : state.operatingMode === 'SACN'
+                              ? 'bg-black/40 text-white border border-white/30'
                               : (state.isCueActive 
                                   ? (state.operatingMode === 'Presenter' || state.operatingMode === 'Presenter_P2P'
                                       ? 'bg-emerald-950 text-emerald-300 border border-emerald-500' 
@@ -829,6 +903,8 @@ export const AtomSimulator: React.FC<AtomSimulatorProps> = ({
                               ? `DEV ${state.mscDeviceId}`
                               : state.operatingMode === 'vMix'
                               ? (state.vmixTallyState === 1 ? '● PRG' : state.vmixTallyState === 2 ? '● PVW' : 'STANDBY')
+                              : state.operatingMode === 'SACN'
+                              ? `Thr:${state.sacnThreshold}`
                               : (state.isCueActive ? '● ACTIVE' : 'OFF')}
                           </span>
                         </div>
@@ -949,6 +1025,12 @@ export const AtomSimulator: React.FC<AtomSimulatorProps> = ({
                               <div>Input: <span>#{state.vmixInput}</span> | Status: <span className="font-bold">{getStatusLabel()}</span></div>
                               <div>Button: <span>{state.vmixBtnAction === 0 ? 'Diag Screen' : state.vmixBtnAction === 1 ? 'PreviewInput' : 'ActiveInput'}</span></div>
                             </>
+                          ) : state.operatingMode === 'SACN' ? (
+                            <>
+                              <div>sACN DMX: <span>Uni {state.sacnUniverse} (5568)</span></div>
+                              <div>Thr: <span>{state.sacnThreshold}</span> | R{state.sacnChRed} G{state.sacnChGreen} Y{state.sacnChYellow} B{state.sacnChBlue}</div>
+                              <div>P{state.sacnChPurple} O{state.sacnChOrange} | <span className="font-bold">{getStatusLabel()}</span></div>
+                            </>
                           ) : (
                             <>
                               <div>Grp: <span>{state.pairingGroup}</span></div>
@@ -1044,6 +1126,7 @@ export const AtomSimulator: React.FC<AtomSimulatorProps> = ({
                 {state.operatingMode === 'ETC_CueSystem' ? 'Send Performer ACK' :
                  state.operatingMode === 'NMOS_IS07' ? 'Toggle IS-07 PRG' :
                  state.operatingMode === 'vMix' ? (state.vmixBtnAction === 0 ? 'Toggle Diag Screen' : state.vmixBtnAction === 1 ? 'Send PreviewInput' : 'Send ActiveInput') :
+                 state.operatingMode === 'SACN' ? 'Toggle Diag Screen' :
                  'Toggle Cue Ch1'}
               </span>
             </div>
@@ -1284,6 +1367,23 @@ export const AtomSimulator: React.FC<AtomSimulatorProps> = ({
                 <span>vMix Tally</span>
               </div>
               <p className="text-[10.5px] text-neutral-400 mt-0.5">TCP API (Port 8099)</p>
+            </button>
+
+            {/* sACN (E1.31 DMX) Receiver Mode */}
+            <button
+              type="button"
+              onClick={() => setState(prev => ({ ...prev, operatingMode: 'SACN' }))}
+              className={`p-2.5 rounded-xl border text-left transition-all cursor-pointer ${
+                state.operatingMode === 'SACN'
+                  ? 'bg-purple-950/60 text-white border-purple-400 shadow-md shadow-purple-950/50'
+                  : 'bg-neutral-950 text-neutral-400 border-neutral-800 hover:border-neutral-700'
+              }`}
+            >
+              <div className="font-bold text-xs font-mono text-purple-400 flex items-center gap-1">
+                <Layers className="w-3.5 h-3.5" />
+                <span>sACN (DMX)</span>
+              </div>
+              <p className="text-[10.5px] text-neutral-400 mt-0.5">E1.31 UDP 5568 (6 Colors)</p>
             </button>
           </div>
 
@@ -2007,38 +2107,220 @@ export const AtomSimulator: React.FC<AtomSimulatorProps> = ({
                 </button>
               </div>
             </div>
+          ) : state.operatingMode === 'SACN' ? (
+            <div className="p-4 bg-neutral-950 rounded-xl border border-purple-900/40 space-y-3">
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-bold text-purple-400 uppercase tracking-wider flex items-center gap-1.5">
+                  <Layers className="w-4 h-4" />
+                  <span>sACN / E1.31 DMX Receiver (UDP 5568 · 239.255.{(state.sacnUniverse >> 8) & 0xff}.{state.sacnUniverse & 0xff})</span>
+                </span>
+                <span className="text-[11px] font-mono text-neutral-400">Universe {state.sacnUniverse}</span>
+              </div>
+              <p className="text-xs text-neutral-400">
+                DMX Start Code <code>0x00</code>. Priority order when channels exceed threshold ({state.sacnThreshold}):{' '}
+                <strong>Red &gt; Green &gt; Yellow &gt; Blue &gt; Purple &gt; Orange</strong>.
+              </p>
+
+              <div className="p-2.5 bg-neutral-900/90 rounded-lg border border-purple-900/30 flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono">
+                <span className="text-neutral-300">
+                  Discover Console (Art-Net <code>ArtPoll</code> 6454 / E1.31 <code>239.255.250.214</code>):
+                </span>
+                <div className="flex flex-wrap gap-1.5">
+                  {[
+                    { name: 'ETC Eos (sACN)', uni: 1 },
+                    { name: 'grandMA3 (Art-Net)', uni: 4 },
+                    { name: 'MagicQ (Art-Net)', uni: 3 }
+                  ].map((preset) => (
+                    <button
+                      key={preset.name}
+                      type="button"
+                      onClick={() => setState(prev => ({ ...prev, sacnUniverse: preset.uni }))}
+                      className={`px-2 py-0.5 rounded border text-[10px] cursor-pointer transition-colors ${
+                        state.sacnUniverse === preset.uni
+                          ? 'bg-purple-700 text-white border-purple-500 font-bold'
+                          : 'bg-neutral-950 text-purple-300 border-neutral-700 hover:border-purple-500'
+                      }`}
+                    >
+                      {preset.name} &rarr; U{preset.uni} (239.255.0.{preset.uni})
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs font-mono">
+                <div>
+                  <label className="text-[10px] text-neutral-400 block mb-1">SACN UNIVERSE (1-63999):</label>
+                  <input
+                    type="number"
+                    min={1}
+                    max={63999}
+                    value={state.sacnUniverse}
+                    onChange={(e) => setState(prev => ({ ...prev, sacnUniverse: Math.max(1, Math.min(63999, parseInt(e.target.value) || 1)) }))}
+                    className="w-full bg-neutral-900 border border-neutral-700 rounded px-2 py-1 text-purple-300 font-bold text-xs"
+                  />
+                </div>
+                <div>
+                  <label className="text-[10px] text-neutral-400 block mb-1">ON THRESHOLD (1-255):</label>
+                  <input
+                    type="number"
+                    min={1}
+                    max={255}
+                    value={state.sacnThreshold}
+                    onChange={(e) => setState(prev => ({ ...prev, sacnThreshold: Math.max(1, Math.min(255, parseInt(e.target.value) || 128)) }))}
+                    className="w-full bg-neutral-900 border border-neutral-700 rounded px-2 py-1 text-white font-bold text-xs"
+                  />
+                </div>
+                <div>
+                  <label className="text-[10px] text-neutral-400 block mb-1">CUSTOM LABEL:</label>
+                  <input
+                    type="text"
+                    value={state.sacnLabel}
+                    onChange={(e) => setState(prev => ({ ...prev, sacnLabel: e.target.value }))}
+                    placeholder={`sACN U${state.sacnUniverse}`}
+                    className="w-full bg-neutral-900 border border-neutral-700 rounded px-2 py-1 text-white font-bold text-xs"
+                  />
+                </div>
+              </div>
+
+              <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5 pt-2 border-t border-neutral-800 text-xs font-mono">
+                {([
+                  { key: 'red' as const, chField: 'sacnChRed' as const, label: 'Red (P1)', badge: 'text-red-400', accent: 'accent-red-500' },
+                  { key: 'green' as const, chField: 'sacnChGreen' as const, label: 'Green (P2)', badge: 'text-emerald-400', accent: 'accent-emerald-500' },
+                  { key: 'yellow' as const, chField: 'sacnChYellow' as const, label: 'Yellow (P3)', badge: 'text-yellow-400', accent: 'accent-yellow-400' },
+                  { key: 'blue' as const, chField: 'sacnChBlue' as const, label: 'Blue (P4)', badge: 'text-blue-400', accent: 'accent-blue-500' },
+                  { key: 'purple' as const, chField: 'sacnChPurple' as const, label: 'Purple (P5)', badge: 'text-purple-400', accent: 'accent-purple-500' },
+                  { key: 'orange' as const, chField: 'sacnChOrange' as const, label: 'Orange (P6)', badge: 'text-orange-400', accent: 'accent-orange-500' }
+                ]).map((item) => {
+                  const val = state.sacnLevels[item.key];
+                  const chNum = state[item.chField];
+                  const isOn = chNum > 0 && val >= state.sacnThreshold;
+                  return (
+                    <div key={item.key} className="p-2.5 bg-neutral-900 rounded-lg border border-neutral-800 space-y-1.5">
+                      <div className="flex items-center justify-between">
+                        <span className={`font-bold text-[11px] ${item.badge}`}>{item.label}</span>
+                        <span className="text-[10px] text-neutral-400">Ch {chNum || 'Off'} · {val}</span>
+                      </div>
+                      <input
+                        type="range"
+                        min={0}
+                        max={255}
+                        value={val}
+                        onChange={(e) => {
+                          const next = parseInt(e.target.value) || 0;
+                          setState(prev => ({
+                            ...prev,
+                            sacnLevels: { ...prev.sacnLevels, [item.key]: next }
+                          }));
+                        }}
+                        className={`w-full ${item.accent} cursor-pointer`}
+                      />
+                      <div className="flex items-center justify-between gap-1">
+                        <input
+                          type="number"
+                          min={0}
+                          max={512}
+                          value={chNum}
+                          onChange={(e) => {
+                            const nextCh = Math.max(0, Math.min(512, parseInt(e.target.value) || 0));
+                            setState(prev => ({ ...prev, [item.chField]: nextCh }));
+                          }}
+                          className="w-16 bg-neutral-950 border border-neutral-700 rounded px-1.5 py-0.5 text-[10px] text-white"
+                          title="DMX Channel (0 = disabled, 1..512)"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => setState(prev => ({
+                            ...prev,
+                            sacnLevels: { ...prev.sacnLevels, [item.key]: isOn ? 0 : 255 }
+                          }))}
+                          className={`px-2 py-0.5 rounded text-[10px] font-bold border cursor-pointer ${
+                            isOn ? 'bg-neutral-800 text-white border-current' : 'bg-neutral-950 text-neutral-400 border-neutral-700'
+                          }`}
+                        >
+                          {isOn ? 'FULL (255)' : 'SET FULL'}
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
           ) : (
-            <div className="p-3.5 bg-neutral-950 rounded-xl border border-neutral-800 grid grid-cols-1 sm:grid-cols-4 gap-3 text-xs font-mono">
-              <div>
-                <span className="text-neutral-500 block text-[10px]">PAIRING GROUP (ISOLATION):</span>
-                <input 
-                  type="text" 
-                  value={state.pairingGroup}
-                  onChange={(e) => setState(prev => ({ ...prev, pairingGroup: e.target.value }))}
-                  className="w-full bg-neutral-900 border border-neutral-700 rounded px-2 py-1 text-white font-bold mt-1 text-xs"
-                />
+            <div className="space-y-3">
+              <div className="p-3.5 bg-neutral-950 rounded-xl border border-neutral-800 grid grid-cols-1 sm:grid-cols-4 gap-3 text-xs font-mono">
+                <div>
+                  <span className="text-neutral-500 block text-[10px]">PAIRING GROUP (ISOLATION):</span>
+                  <input 
+                    type="text" 
+                    value={state.pairingGroup}
+                    onChange={(e) => setState(prev => ({ ...prev, pairingGroup: e.target.value }))}
+                    className="w-full bg-neutral-900 border border-neutral-700 rounded px-2 py-1 text-white font-bold mt-1 text-xs"
+                  />
+                </div>
+                <div>
+                  <span className="text-neutral-500 block text-[10px]">TSL RETURN PORT (ITEM 3):</span>
+                  <input 
+                    type="text" 
+                    value={state.tslPort}
+                    onChange={(e) => setState(prev => ({ ...prev, tslPort: e.target.value }))}
+                    className="w-full bg-neutral-900 border border-neutral-700 rounded px-2 py-1 text-cyan-400 font-bold mt-1 text-xs"
+                  />
+                </div>
+                <div>
+                  <span className="text-neutral-500 block text-[10px]">PAIRED PEER TARGET:</span>
+                  <span className="text-cyan-400 font-bold block mt-2 truncate">
+                    {state.pairedTargetName} ({state.pairedTargetIP})
+                  </span>
+                </div>
+                <div>
+                  <span className="text-neutral-500 block text-[10px]">TSL 3.1 CUE BYTE:</span>
+                  <span className="text-emerald-400 font-bold block mt-2">
+                    {state.operatingMode.includes('Presenter') ? '0x31 (Preview Return)' : '0x32 (Program Return)'}
+                  </span>
+                </div>
               </div>
-              <div>
-                <span className="text-neutral-500 block text-[10px]">TSL RETURN PORT (ITEM 3):</span>
-                <input 
-                  type="text" 
-                  value={state.tslPort}
-                  onChange={(e) => setState(prev => ({ ...prev, tslPort: e.target.value }))}
-                  className="w-full bg-neutral-900 border border-neutral-700 rounded px-2 py-1 text-cyan-400 font-bold mt-1 text-xs"
-                />
-              </div>
-              <div>
-                <span className="text-neutral-500 block text-[10px]">PAIRED PEER TARGET:</span>
-                <span className="text-cyan-400 font-bold block mt-2 truncate">
-                  {state.pairedTargetName} ({state.pairedTargetIP})
-                </span>
-              </div>
-              <div>
-                <span className="text-neutral-500 block text-[10px]">TSL 3.1 CUE BYTE:</span>
-                <span className="text-emerald-400 font-bold block mt-2">
-                  {state.operatingMode.includes('Presenter') ? '0x31 (Preview Return)' : '0x32 (Program Return)'}
-                </span>
-              </div>
+
+              {(state.operatingMode === 'TP' || state.operatingMode === 'Presenter') && (
+                <div className="p-3.5 bg-neutral-950 rounded-xl border border-blue-900/40 space-y-2 text-xs font-mono">
+                  <div className="flex items-center justify-between">
+                    <span className="text-blue-400 font-bold flex items-center gap-1.5">
+                      <MessageSquare className="w-3.5 h-3.5" />
+                      <span>Tally Arbiter Web Client Chat (Socket.IO &quot;messaging&quot;)</span>
+                    </span>
+                    <span className="text-[10px] text-neutral-400">Displays below channel name</span>
+                  </div>
+                  <div className="flex flex-wrap gap-2">
+                    <input
+                      type="text"
+                      value={state.taChatMessage}
+                      onChange={(e) => setState(prev => ({ ...prev, taChatMessage: e.target.value }))}
+                      placeholder="e.g. client: Standby Camera 1 for wide shot..."
+                      className="flex-1 min-w-[200px] bg-neutral-900 border border-neutral-700 rounded-lg px-2.5 py-1.5 text-xs text-white focus:outline-none focus:border-blue-500"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setState(prev => ({ ...prev, taChatMessage: 'Producer: Hold frame on soloist - 30s to cue!' }))}
+                      className="px-2.5 py-1 bg-neutral-800 hover:bg-neutral-700 text-neutral-200 rounded border border-neutral-700 text-[11px] cursor-pointer"
+                    >
+                      Simulate Long Chat
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setState(prev => ({ ...prev, taChatMessage: 'Standby Cam 1' }))}
+                      className="px-2.5 py-1 bg-neutral-800 hover:bg-neutral-700 text-neutral-200 rounded border border-neutral-700 text-[11px] cursor-pointer"
+                    >
+                      Short Chat
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setState(prev => ({ ...prev, taChatMessage: '' }))}
+                      className="px-2.5 py-1 bg-neutral-800 hover:bg-neutral-700 text-neutral-400 rounded border border-neutral-700 text-[11px] cursor-pointer"
+                    >
+                      Clear
+                    </button>
+                  </div>
+                </div>
+              )}
             </div>
           )}
         </div>
