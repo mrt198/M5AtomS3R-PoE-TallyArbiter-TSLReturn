@@ -429,13 +429,13 @@ char sc = states.charAt(vmix_input - 1); // '1'=Program (Red), '2'=Preview (Gree
   {
     category: 'Wi-Fi AP Scanner (/wifi), rtpMIDI mDNS & Separate MTC Receiver (/rtpmidi)',
     original: `// Legacy: Single monolithic RTP-MIDI UDP socket & manual-only Wi-Fi credentials`,
-    adapted: `// AtomS3R: Dedicated /wifi STA Scanner & Dual AppleMIDI (_apple-midi._udp) Receivers
+    adapted: `// AtomS3R: Dedicated /wifi STA Scanner & Dual RFC 6295 AppleMIDI (_apple-midi._udp) Receivers
 // /wifi: temporarily enters WIFI_STA for async WiFi.scanNetworks(), then returns to WIFI_OFF on PoE
-// /rtpmidi: registers 2 independent Bonjour sessions + dual UDP control/data ports:
+// /rtpmidi: queries mdns_query_ptr("_apple-midi", "_udp") exposing rtpMIDI session (instance_name) + host
 //   - rtpMidiCtrlUdp / rtpMidiDataUdp (Default 5004/5005) for 6-color Tally & MSC RP-002
-//   - mtcCtrlUdp / mtcDataUdp         (Default 5006/5007) for Global SMPTE MTC across all 14 modes
-// Also supports RFC 6295 INVITE/OK/BY/CK AppleMIDI handshake & return MIDI transmission`,
-    explanation: 'Adds interactive 2.4 GHz Wi-Fi AP scanning and dual-radio opt-in on /wifi without sacrificing LwIP W5500 safety, alongside a full AppleMIDI / Bonjour manager on /rtpmidi with separate Mode and Global MTC UDP sockets.'
+//   - mtcCtrlUdp / mtcDataUdp         (Default 5006/5007) for Global SMPTE MTC across all 15 modes
+// Implements 2-port Control+Data IN/OK, RFC 6295 CK0 clock sync, and Z(0x20)/J(0x40) journal bounds`,
+    explanation: 'Adds interactive 2.4 GHz Wi-Fi AP scanning and dual-radio opt-in on /wifi, alongside RFC 6295 compliant Control+Data AppleMIDI receivers, periodic CK clock sync, strict Z/J journal boundary parsing for MTC Quarter-Frame/SysEx feeds, and Bonjour discovery displaying both rtpMIDI channel/session names and workstation IDs.'
   },
   {
     category: 'Non-Resetting /save, TP P2P Preview & 6-State Protocol Arbitration',

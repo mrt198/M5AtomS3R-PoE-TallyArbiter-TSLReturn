@@ -19,8 +19,8 @@ A multi-protocol broadcast tally light, theatrical stage cue outstation, and SMP
 - **Dual AppleMIDI Receivers & Bonjour Discovery (`/rtpmidi`):**
   - Independent RFC 6295 UDP control/data receivers prevent port collisions when reading SMPTE timecode globally alongside any other mode:
     - **Mode Receiver** (default UDP `5004`/`5005`): 6-color rtpMIDI tallies, MSC RP-002 cues, and RTP-MIDI button return packets.
-    - **Separate Global MTC Receiver** (default UDP `5006`/`5007`): Always-on SMPTE MIDI Time Code (`HH:MM:SS:FF`) across all 15 modes.
-  - Supports Bonjour (`_apple-midi._udp`) registration, peer scanning (`/api/rtpmidi/discover`), and `IN`/`OK`/`BY`/`CK` AppleMIDI session handshakes.
+    - **Separate Global MTC Receiver** (default UDP `5006`/`5007`): Always-on SMPTE MIDI Time Code (`HH:MM:SS:FF`) across all 15 modes (auto-enabled on MTC invite).
+  - Queries `_apple-midi._udp` via ESP-IDF `mdns_query_ptr` to display each peer's **rtpMIDI Channel / Session Name** (`instance_name`) alongside its workstation hostname (`HAPI_756`, etc.), and implements full 2-port Control+Data `IN`/`OK`/`BY`/`CK` clock sync and strict `Z`/`J` Recovery Journal boundary parsing for Quarter-Frame (`0xF1`) and Full-Frame SysEx feeds.
 - **vMix Live Production Tally (`vMix` Mode):** Direct TCP `SUBSCRIBE TALLY` connection to vMix on port `8099` with configurable Input number, optional Preview/Cut button action, and Core 0 isolation so offline timeouts never block Core 1 UI rendering.
 - **Dual-Core FreeRTOS Stability & Non-Resetting Web `/save`:**
   - 7-second W5500 DHCP boot grace window + `ETH.setDefault()` + `espConnect.setAutoRestart(false)` + `ArduinoOTA.setMdnsEnabled(false)` eliminates busy-network IGMP/LwIP Core 0 crashes.

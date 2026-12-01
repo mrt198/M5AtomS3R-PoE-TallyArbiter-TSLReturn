@@ -106,8 +106,8 @@ Adapted and expanded from the M5StickC/StickC-Plus Tally Arbiter listener firmwa
 The firmware runs two completely independent RFC 6295 AppleMIDI receivers so SMPTE MTC timecode never collides with Tally, OSC, Promptside, or MSC traffic:
 
 1. **Mode Receiver (`rtpMidiCtrlUdp` / `rtpMidiDataUdp`, default UDP `5004` / `5005`):** Handles 6-color `RTP_MIDI` tallies, `MSC_RTP_MIDI` cues, and outgoing MIDI button return feedback wrapped in RFC 6295 RTP-MIDI packets.
-2. **Separate Global MTC Receiver (`mtcCtrlUdp` / `mtcDataUdp`, default UDP `5006` / `5007`):** Decodes Quarter-Frame (`0xF1`) and Full-Frame SysEx (`0xF0 0x7F ... 0xF7`) SMPTE timecode at 24/25/29.97DF/30 fps across all 15 operating modes whenever **MTC Reader** is enabled.
-3. Both receivers register separate `_apple-midi._udp` Bonjour sessions, support `IN`/`OK`/`BY`/`CK` AppleMIDI control handshakes, and can discover/invite hosts from `/rtpmidi`.
+2. **Separate Global MTC Receiver (`mtcCtrlUdp` / `mtcDataUdp`, default UDP `5006` / `5007`):** Decodes Quarter-Frame (`0xF1`) and Full-Frame SysEx (`0xF0 0x7F ... 0xF7`) SMPTE timecode at 24/25/29.97DF/30 fps across all 15 operating modes whenever **MTC Reader** is enabled (auto-enabled on MTC invite).
+3. Both receivers register separate `_apple-midi._udp` Bonjour sessions, resolve both **rtpMIDI channel/session names (`instance_name`)** and workstation hostnames via `mdns_query_ptr`, complete 2-port Control+Data `IN`/`OK`/`CK` handshakes with periodic clock sync, and enforce RFC 6295 `Z`/`J` Recovery Journal bounds so MTC streams never get skipped.
 
 ---
 

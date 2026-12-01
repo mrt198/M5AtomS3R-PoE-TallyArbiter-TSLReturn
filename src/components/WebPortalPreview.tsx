@@ -48,6 +48,7 @@ interface DiscoveredWifiAp {
 
 interface DiscoveredMidiEndpoint {
   name: string;
+  session?: string;
   host: string;
   ip: string;
   port: number;
@@ -442,22 +443,25 @@ export const WebPortalPreview: React.FC<WebPortalPreviewProps> = ({ state, setSt
     setTimeout(() => {
       setIsScanningMidi(false);
       setDiscoveredMidiPeers([
-        { name: 'QLab-FOH-MacBook', host: 'qlab-foh.local', ip: '192.168.1.40', port: 5004 },
-        { name: 'MainShow-MacStudio', host: 'show-studio.local', ip: '192.168.1.42', port: 5006 },
-        { name: 'Reaper-MTC-Master', host: 'reaper-mtc.local', ip: '192.168.1.55', port: 5004 }
+        { name: 'HAPI MTC Out [MTC]', session: 'HAPI MTC Out', host: 'HAPI_756.local', ip: '192.168.1.48', port: 5004 },
+        { name: 'QLab Main Cue [Mode]', session: 'QLab Main Cue', host: 'qlab-foh.local', ip: '192.168.1.40', port: 5004 },
+        { name: 'Reaper MTC Sync [MTC]', session: 'Reaper MTC Sync', host: 'show-studio.local', ip: '192.168.1.55', port: 5006 }
       ]);
     }, 700);
   };
 
   const handleAssignMidiPeer = (target: 'mode' | 'mtc', ep: DiscoveredMidiEndpoint) => {
+    const channelLabel = ep.session || ep.name;
     if (target === 'mode') {
       setFormRtpPeerHost(ep.ip);
       setFormRtpPeerPort(ep.port);
-      setMidiInviteFeedback(`Sent AppleMIDI INVITE (IN) from Mode RX (${formRtpSessionName}) -> ${ep.ip}:${ep.port}`);
+      setMidiInviteFeedback(`Sent AppleMIDI INVITE (IN) from Mode RX (${formRtpSessionName}) -> ${channelLabel} (${ep.ip}:${ep.port})`);
     } else {
+      setFormMtcReader(true);
       setFormMtcPeerHost(ep.ip);
       setFormMtcPeerPort(ep.port);
-      setMidiInviteFeedback(`Sent AppleMIDI INVITE (IN) from MTC RX (${formMtcSessionName}) -> ${ep.ip}:${ep.port}`);
+      setState(prev => ({ ...prev, mtcReaderEnabled: true, mtcPeerHost: ep.ip, mtcPeerPort: ep.port }));
+      setMidiInviteFeedback(`Enabled Global MTC & sent AppleMIDI INVITE (IN) from MTC RX (${formMtcSessionName}) -> ${channelLabel} (${ep.ip}:${ep.port})`);
     }
     setTimeout(() => setMidiInviteFeedback(null), 3500);
   };
@@ -718,12 +722,12 @@ export const WebPortalPreview: React.FC<WebPortalPreviewProps> = ({ state, setSt
 
                 {discoveredMidiPeers && (
                   <div className="space-y-2 p-3 bg-neutral-900 rounded-lg border border-neutral-700/70">
-                    <div className="text-[11px] font-mono text-neutral-400">Discovered macOS Audio MIDI / QLab / Reaper Hosts:</div>
+                    <div className="text-[11px] font-mono text-neutral-400">Discovered rtpMIDI Channels / Sessions (_apple-midi._udp):</div>
                     {discoveredMidiPeers.map((ep, idx) => (
                       <div key={idx} className="p-2.5 bg-neutral-950 border border-neutral-800 rounded-lg flex flex-wrap items-center justify-between gap-2 text-xs font-mono">
                         <div>
-                          <div className="font-bold text-white">{ep.name}</div>
-                          <div className="text-[11px] text-neutral-400">{ep.host} ({ep.ip}:{ep.port})</div>
+                          <div className="font-bold text-white">{ep.session || ep.name}</div>
+                          <div className="text-[11px] text-neutral-400">Host: {ep.host} • {ep.ip}:{ep.port}</div>
                         </div>
                         <div className="flex gap-1.5">
                           <button

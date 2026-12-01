@@ -336,7 +336,7 @@ export function UserManual() {
             <div className="bg-slate-800/60 border border-slate-700/60 rounded-lg p-4 space-y-2">
               <h3 className="font-semibold text-white text-sm">Separate rtpMIDI Mode Receiver vs. MTC Receiver (<code>/rtpmidi</code>):</h3>
               <p className="text-slate-300 text-xs">
-                The firmware runs two completely independent RFC 6295 AppleMIDI receivers managed on the dedicated <code>/rtpmidi</code> portal page, each with its own UDP control/data port pair and Bonjour (<code>_apple-midi._udp</code>) mDNS session:
+                The firmware runs two completely independent RFC 6295 AppleMIDI receivers managed on the dedicated <code>/rtpmidi</code> portal page, each with its own UDP control/data port pair and Bonjour (<code>_apple-midi._udp</code>) mDNS session. Bonjour peer scanning resolves both the <strong>rtpMIDI Channel / Session Name</strong> (DNS-SD <code>instance_name</code>) and the workstation hostname (e.g. <code>HAPI_756</code>):
               </p>
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 pt-1 text-xs">
                 <div className="bg-slate-900 p-2.5 rounded border border-slate-700 space-y-1">
@@ -345,7 +345,7 @@ export function UserManual() {
                 </div>
                 <div className="bg-slate-900 p-2.5 rounded border border-slate-700 space-y-1">
                   <span className="text-amber-400 font-bold block">Separate MTC Receiver (Default UDP 5006 / 5007)</span>
-                  <span className="text-slate-400 block">Always-on across all 15 operating modes whenever <strong>MTC Reader</strong> is enabled, avoiding any UDP port collision with Tally Arbiter, OSC, or MSC.</span>
+                  <span className="text-slate-400 block">Always-on across all 15 operating modes whenever <strong>MTC Reader</strong> is enabled (and auto-enabled on <em>Invite MTC RX</em>), avoiding any UDP port collision with Tally Arbiter, OSC, or MSC.</span>
                 </div>
               </div>
             </div>
@@ -414,7 +414,8 @@ export function UserManual() {
             <div className="bg-slate-800/60 border border-slate-700/60 rounded-lg p-4 space-y-3">
               <h3 className="font-semibold text-white text-sm">Timecode Decoding Specs:</h3>
               <ul className="list-disc list-inside text-xs text-slate-300 space-y-1.5">
-                <li>Parses standard <strong>Quarter-Frame messages</strong> (status byte <code>0xF1</code>): 8 pieces assembled per 2 frames.</li>
+                <li>Completes the full <strong>RFC 6295 2-port AppleMIDI handshake</strong> (Control + Data <code>IN</code>/<code>OK</code>, periodic <code>CK0</code> clock sync, and <code>Z</code> delta-time / <code>J</code> Recovery Journal boundaries).</li>
+                <li>Parses standard <strong>Quarter-Frame messages</strong> (status byte <code>0xF1</code>): 8 pieces (forward or reverse) assembled per 2 frames.</li>
                 <li>Parses <strong>Full-Frame SysEx messages</strong> (<code>0xF0 0x7F ... 01 01 hr min sec fr 0xF7</code>) on cue jumps and locator scrubbing.</li>
                 <li>Supports standard frame rates: <strong>24 fps, 25 fps, 29.97 drop-frame, and 30 fps</strong>.</li>
                 <li>Displays format: <code>HH:MM:SS:FF</code> in bright cyan on black badge.</li>
