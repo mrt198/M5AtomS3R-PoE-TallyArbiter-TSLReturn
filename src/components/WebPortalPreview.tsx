@@ -805,10 +805,19 @@ export const WebPortalPreview: React.FC<WebPortalPreviewProps> = ({ state, setSt
                   </div>
 
                   <div className="p-4 bg-neutral-900/90 rounded-xl border border-amber-700/40 space-y-3">
-                    <div className="flex items-center justify-between">
-                      <h3 className="text-xs font-bold text-amber-300 uppercase tracking-wider">
-                        2. Separate Global MTC Timecode AppleMIDI Receiver
-                      </h3>
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <h3 className="text-xs font-bold text-amber-300 uppercase tracking-wider">
+                          2. Separate Global MTC Timecode AppleMIDI Receiver
+                        </h3>
+                        <span className={`px-2 py-0.5 rounded-full text-[10px] font-mono font-bold ${
+                          state.mtcPeerHost
+                            ? 'bg-emerald-600 text-white'
+                            : 'bg-neutral-700 text-neutral-300'
+                        }`}>
+                          {state.mtcPeerHost ? `Ctrl+Data Locked: ${state.mtcPeerHost}` : 'Independent Port'}
+                        </span>
+                      </div>
                       <label className="flex items-center gap-1.5 text-xs text-amber-200 cursor-pointer">
                         <input
                           type="checkbox"
@@ -817,6 +826,10 @@ export const WebPortalPreview: React.FC<WebPortalPreviewProps> = ({ state, setSt
                         />
                         <span>Enable Global MTC</span>
                       </label>
+                    </div>
+                    <div className="text-[11px] font-mono text-neutral-300 bg-neutral-950/80 border border-neutral-800 rounded-lg px-3 py-1.5 flex flex-wrap items-center justify-between gap-2">
+                      <span>Live MTC: <strong className="text-amber-300">{state.mtcTimecode || '--:--:--:--'}</strong></span>
+                      <span className="text-neutral-400">RX Pkts: {state.mtcReaderEnabled ? 128 : 0} (QF:{state.mtcReaderEnabled ? 126 : 0} SysEx:{state.mtcReaderEnabled ? 2 : 0})</span>
                     </div>
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                       <div>

@@ -414,10 +414,11 @@ export function UserManual() {
             <div className="bg-slate-800/60 border border-slate-700/60 rounded-lg p-4 space-y-3">
               <h3 className="font-semibold text-white text-sm">Timecode Decoding Specs:</h3>
               <ul className="list-disc list-inside text-xs text-slate-300 space-y-1.5">
-                <li>Completes the full <strong>RFC 6295 2-port AppleMIDI handshake</strong> (Control + Data <code>IN</code>/<code>OK</code>, periodic <code>CK0</code> clock sync, and <code>Z</code> delta-time / <code>J</code> Recovery Journal boundaries).</li>
+                <li>Completes the full <strong>RFC 6295 2-port AppleMIDI handshake</strong> (Control + Data <code>IN</code>/<code>OK</code> with automatic Data retries, <code>CK0</code> clock sync warmup, periodic <code>RS</code> Receiver Feedback on Control to keep DAW/HAPI Recovery Journals clear, and <code>Z</code>/<code>J</code> boundary parsing).</li>
+                <li>Uses two-pass Core 1 <code>_apple-midi._udp</code> mDNS discovery with hostname <code>A</code>-record fallback so devices without inline IPv4 records (e.g., Merging HAPI, Windows rtpMIDI) appear alongside their channel names, plus deferred LCD rendering to avoid UDP drops during 100–120 Hz Quarter-Frame bursts.</li>
                 <li>Parses standard <strong>Quarter-Frame messages</strong> (status byte <code>0xF1</code>): 8 pieces (forward or reverse) assembled per 2 frames.</li>
                 <li>Parses <strong>Full-Frame SysEx messages</strong> (<code>0xF0 0x7F ... 01 01 hr min sec fr 0xF7</code>) on cue jumps and locator scrubbing.</li>
-                <li>Supports standard frame rates: <strong>24 fps, 25 fps, 29.97 drop-frame, and 30 fps</strong>.</li>
+                <li>Supports standard frame rates: <strong>24 fps, 25 fps, 29.97 drop-frame, and 30 fps</strong> with live Ctrl+Data lock &amp; RX telemetry on <code>/rtpmidi</code>.</li>
                 <li>Displays format: <code>HH:MM:SS:FF</code> in bright cyan on black badge.</li>
               </ul>
             </div>

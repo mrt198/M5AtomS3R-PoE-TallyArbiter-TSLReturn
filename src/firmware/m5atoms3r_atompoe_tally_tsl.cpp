@@ -189,15 +189,26 @@ bool   midi_active_green     = false;
 bool   midi_active_yellow    = false;
 bool   midi_active_blue      = false;
 bool   midi_active_white     = false;
+// rtpMIDI / AppleMIDI Session & Handshake State
 String rtpmidi_session_name      = "";
 bool   rtpmidi_mdns_enabled      = true;
 String rtpmidi_peer_host         = "";
 int    rtpmidi_peer_port         = 5004;
 bool   rtpmidi_session_connected = false;
+bool   rtpmidi_ctrl_connected    = false;
+bool   rtpmidi_data_connected    = false;
 String rtpmidi_last_sender       = "";
 IPAddress rtpmidi_peer_ip        = IPAddress(0, 0, 0, 0);
+uint16_t rtpmidi_peer_ctrl_port  = 5004;
 uint16_t rtpmidi_peer_data_port  = 5005;
 unsigned long rtpmidi_last_ck_ms = 0;
+unsigned long rtpmidi_last_data_in_ms = 0;
+uint8_t rtpmidi_data_in_retries  = 0;
+uint32_t rtpmidi_local_ssrc      = 0;
+uint16_t rtpmidi_last_seq        = 0;
+bool   rtpmidi_rs_pending        = false;
+unsigned long rtpmidi_last_rs_ms = 0;
+uint8_t rtpmidi_running_status   = 0;
 WiFiUDP rtpMidiCtrlUdp;
 WiFiUDP rtpMidiDataUdp;
 uint16_t activeRtpMidiBoundPort  = 0;
@@ -263,10 +274,27 @@ bool   mtc_mdns_enabled       = true;            // Advertise separate _apple-mi
 String mtc_peer_host          = "";              // Optional remote MTC initiator IP/hostname
 int    mtc_peer_port          = 5004;            // Remote MTC peer control port
 bool   mtc_session_connected  = false;
+bool   mtc_ctrl_connected     = false;
+bool   mtc_data_connected     = false;
 String mtc_last_sender        = "";
 IPAddress mtc_peer_ip         = IPAddress(0, 0, 0, 0);
+uint16_t mtc_peer_ctrl_port   = 5004;
 uint16_t mtc_peer_data_port   = 5005;
 unsigned long mtc_last_ck_ms  = 0;
+unsigned long mtc_last_data_in_ms = 0;
+uint8_t mtc_data_in_retries   = 0;
+uint8_t mtc_ck_warmup_left    = 0;
+uint32_t mtc_local_ssrc       = 0;
+uint16_t mtc_last_seq         = 0;
+bool   mtc_rs_pending         = false;
+unsigned long mtc_last_rs_ms  = 0;
+uint8_t mtc_running_status    = 0;
+uint32_t mtc_rx_pkt_count     = 0;
+uint32_t mtc_rx_qf_count      = 0;
+uint32_t mtc_rx_sysex_count   = 0;
+String mtc_last_rtp_diag      = "";
+bool   mtcDisplayDirty        = false;
+unsigned long lastMtcRenderMs = 0;
 WiFiUDP mtcCtrlUdp;
 WiFiUDP mtcDataUdp;
 uint16_t activeMtcBoundPort   = 0;
@@ -276,6 +304,19 @@ unsigned long lastMTCTime     = 0;               // Timestamp of last received M
 uint8_t mtc_qframe_pieces[8]  = {0};             // Quarter-frame assembly buffer
 uint8_t mtc_qframe_mask       = 0;               // Bitmask of collected quarter-frame pieces 0..7
 uint8_t mtc_prev_qpiece       = 7;               // Last seen quarter-frame piece index
+
+// Non-blocking mDNS AppleMIDI Discovery Cache (Core 1 multi-pass + missing A-record resolution)
+struct DiscoveredMidiPeer {
+  String session;
+  String hostname;
+  String ip;
+  uint16_t port;
+  String role;
+};
+DiscoveredMidiPeer discoveredMidiPeers[48];
+int discoveredMidiCount = 0;
+volatile bool midiScanRequested = false;
+volatile bool midiScanInProgress = false;
 
 // MIDI Mode Button Return Action (Requirement 6)
 int    midi_btn_type          = 1;               // 0=None, 1=Note Momentary, 2=Note Toggle, 3=CC Momentary, 4=CC Toggle, 5=PC
@@ -471,16 +512,20 @@ void processIncomingTSL();
 void processSingleUdpPacket(int packetSize);
 IPAddress resolveMidiHost(const String& hostOrIp);
 void sendAppleMidiInvite(WiFiUDP& sock, IPAddress targetIP, uint16_t port, uint32_t ssrc, const String& sessName);
+void sendAppleMidiBye(WiFiUDP& sock, IPAddress targetIP, uint16_t port, uint32_t ssrc);
 void sendAppleMidiClockSync(WiFiUDP& sock, IPAddress targetIP, uint16_t port, uint32_t ssrc);
+void sendAppleMidiReceiverFeedback(WiFiUDP& ctrlSock, IPAddress targetIP, uint16_t ctrlPort, uint32_t ssrc, uint16_t seqNum);
+void runAppleMidiMdnsScan();
 void registerAppleMidiMDNS();
 void startMidiReceivers();
 void connectConfiguredMidiPeers();
 bool handleAppleMidiControl(WiFiUDP& sock, WiFiUDP* dataCompanionSock, uint8_t* buf, int len, IPAddress remoteIP, uint16_t remotePort,
-                            uint32_t localSSRC, const String& sessName, bool& sessionConnected,
-                            String& lastSender, IPAddress& peerIp, uint16_t& peerPort, unsigned long& lastCkMs, bool isDataPort);
-void extractMidiPayloadRange(uint8_t* buf, int len, int& startIdx, int& endIdx, bool& isRtp);
+                            uint32_t localSSRC, const String& sessName, bool& sessionConnected, bool& ctrlConnected, bool& dataConnected,
+                            String& lastSender, IPAddress& peerIp, uint16_t& peerCtrlPort, uint16_t& peerDataPort,
+                            unsigned long& lastCkMs, unsigned long& lastDataInMs, uint8_t& dataInRetries, uint8_t* ckWarmupLeft, bool isDataPort);
+void extractMidiPayloadRange(uint8_t* buf, int len, int& startIdx, int& endIdx, bool& isRtp, uint8_t* outCmdHdr = nullptr, uint16_t* outSeq = nullptr);
 int extractMidiPayloadOffset(uint8_t* buf, int len);
-void parseMtcMidiBytes(uint8_t* buf, int endIdx, int startIdx, bool isRtp = false);
+void parseMtcMidiBytes(uint8_t* buf, int endIdx, int startIdx, bool isRtp = false, uint8_t cmdHdr = 0, uint8_t* sessionRunningStatus = nullptr);
 void parseTallyMidiBytes(uint8_t* buf, int endIdx, int startIdx);
 void processRTPMidiPacket(uint8_t* buf, int len, IPAddress remoteIP, uint16_t remotePort);
 void processTallyMidiReceivers();
@@ -1454,8 +1499,14 @@ IPAddress resolveMidiHost(const String& hostOrIp) {
   return MDNS.queryHost(h.c_str(), 1000);
 }
 
+uint32_t generateAppleMidiSSRC(uint32_t tag) {
+  uint32_t r = esp_random();
+  if (r == 0) r = millis() ^ tag;
+  return r ^ tag;
+}
+
 void sendAppleMidiInvite(WiFiUDP& sock, IPAddress targetIP, uint16_t port, uint32_t ssrc, const String& sessName) {
-  if (!networkConnected) return;
+  if (!networkConnected || targetIP == IPAddress(0, 0, 0, 0) || port == 0) return;
   uint8_t pkt[80];
   pkt[0] = 0xFF; pkt[1] = 0xFF;
   pkt[2] = 'I';  pkt[3] = 'N';
@@ -1479,6 +1530,26 @@ void sendAppleMidiInvite(WiFiUDP& sock, IPAddress targetIP, uint16_t port, uint3
   logger(String("[AppleMIDI] Sent IN invitation ('") + safeName + "') -> " + targetIP.toString() + ":" + String(port), "info");
 }
 
+void sendAppleMidiBye(WiFiUDP& sock, IPAddress targetIP, uint16_t port, uint32_t ssrc) {
+  if (!networkConnected || targetIP == IPAddress(0, 0, 0, 0) || port == 0 || ssrc == 0) return;
+  uint8_t byPkt[16];
+  byPkt[0] = 0xFF; byPkt[1] = 0xFF;
+  byPkt[2] = 'B';  byPkt[3] = 'Y';
+  byPkt[4] = 0x00; byPkt[5] = 0x00; byPkt[6] = 0x00; byPkt[7] = 0x02;
+  uint32_t tok = esp_random();
+  byPkt[8]  = (tok >> 24) & 0xFF;
+  byPkt[9]  = (tok >> 16) & 0xFF;
+  byPkt[10] = (tok >> 8)  & 0xFF;
+  byPkt[11] = tok & 0xFF;
+  byPkt[12] = (ssrc >> 24) & 0xFF;
+  byPkt[13] = (ssrc >> 16) & 0xFF;
+  byPkt[14] = (ssrc >> 8)  & 0xFF;
+  byPkt[15] = ssrc & 0xFF;
+  sock.beginPacket(targetIP, port);
+  sock.write(byPkt, sizeof(byPkt));
+  sock.endPacket();
+}
+
 void sendAppleMidiClockSync(WiFiUDP& sock, IPAddress targetIP, uint16_t port, uint32_t ssrc) {
   if (!networkConnected || targetIP == IPAddress(0, 0, 0, 0) || port == 0) return;
   uint8_t ckPkt[36];
@@ -1498,6 +1569,132 @@ void sendAppleMidiClockSync(WiFiUDP& sock, IPAddress targetIP, uint16_t port, ui
   sock.beginPacket(targetIP, port);
   sock.write(ckPkt, sizeof(ckPkt));
   sock.endPacket();
+}
+
+void sendAppleMidiReceiverFeedback(WiFiUDP& ctrlSock, IPAddress targetIP, uint16_t ctrlPort, uint32_t ssrc, uint16_t seqNum) {
+  if (!networkConnected || targetIP == IPAddress(0, 0, 0, 0) || ctrlPort == 0) return;
+  // RFC 6295 Appendix A.4: RS Receiver Feedback on Control port (12 bytes)
+  uint8_t rsPkt[12];
+  rsPkt[0] = 0xFF; rsPkt[1] = 0xFF;
+  rsPkt[2] = 'R';  rsPkt[3] = 'S';
+  rsPkt[4] = (ssrc >> 24) & 0xFF;
+  rsPkt[5] = (ssrc >> 16) & 0xFF;
+  rsPkt[6] = (ssrc >> 8)  & 0xFF;
+  rsPkt[7] = ssrc & 0xFF;
+  rsPkt[8] = (seqNum >> 8) & 0xFF;
+  rsPkt[9] = seqNum & 0xFF;
+  rsPkt[10] = 0x00;
+  rsPkt[11] = 0x00;
+  ctrlSock.beginPacket(targetIP, ctrlPort);
+  ctrlSock.write(rsPkt, sizeof(rsPkt));
+  ctrlSock.endPacket();
+}
+
+void addDiscoveredMidiPeer(const String& sess, const String& host, const String& ip, uint16_t port, const String& role) {
+  if (ip.length() == 0 || port == 0) return;
+  for (int i = 0; i < discoveredMidiCount; i++) {
+    if (discoveredMidiPeers[i].ip == ip && discoveredMidiPeers[i].port == port) {
+      if (discoveredMidiPeers[i].session.length() == 0 && sess.length() > 0) discoveredMidiPeers[i].session = sess;
+      if (discoveredMidiPeers[i].hostname.length() == 0 && host.length() > 0) discoveredMidiPeers[i].hostname = host;
+      if (discoveredMidiPeers[i].role.length() == 0 && role.length() > 0) discoveredMidiPeers[i].role = role;
+      return;
+    }
+  }
+  if (discoveredMidiCount >= 48) return;
+  discoveredMidiPeers[discoveredMidiCount].session  = sess.length() > 0 ? sess : host;
+  discoveredMidiPeers[discoveredMidiCount].hostname = host;
+  discoveredMidiPeers[discoveredMidiCount].ip       = ip;
+  discoveredMidiPeers[discoveredMidiCount].port     = port;
+  discoveredMidiPeers[discoveredMidiCount].role     = role;
+  discoveredMidiCount++;
+}
+
+void runAppleMidiMdnsScan() {
+  discoveredMidiCount = 0;
+  String myIp = getNetworkIPStr();
+
+  // Two-pass mDNS PTR browse catches staggered RFC 6762 responders + resolves missing A records via MDNS.queryHost
+  String cachedHosts[32];
+  String cachedIps[32];
+  int cachedHostCount = 0;
+
+  auto cacheHostIp = [&](const String& h, const String& ip) {
+    if (h.length() == 0 || ip.length() == 0) return;
+    for (int k = 0; k < cachedHostCount; k++) {
+      if (cachedHosts[k].equalsIgnoreCase(h)) return;
+    }
+    if (cachedHostCount < 32) {
+      cachedHosts[cachedHostCount] = h;
+      cachedIps[cachedHostCount] = ip;
+      cachedHostCount++;
+    }
+  };
+  auto lookupHostIp = [&](const String& h) -> String {
+    if (h.length() == 0) return "";
+    for (int k = 0; k < cachedHostCount; k++) {
+      if (cachedHosts[k].equalsIgnoreCase(h)) return cachedIps[k];
+    }
+    return "";
+  };
+
+  for (int pass = 0; pass < 2; pass++) {
+    mdns_result_t *results = NULL;
+    esp_err_t err = mdns_query_ptr("_apple-midi", "_udp", 1400, 64, &results);
+    if (err == ESP_OK && results != NULL) {
+      // Pass A over results: cache any IPv4 addresses already present on records
+      for (mdns_result_t *r = results; r != NULL; r = r->next) {
+        if (r->hostname == NULL) continue;
+        for (mdns_ip_addr_t *a = r->addr; a != NULL; a = a->next) {
+          if (a->addr.type == ESP_IPADDR_TYPE_V4) {
+            cacheHostIp(String(r->hostname), IPAddress(a->addr.u_addr.ip4.addr).toString());
+            break;
+          }
+        }
+      }
+      // Pass B: collect every service, resolving missing inline IPv4 via hostname A-query instead of dropping it
+      for (mdns_result_t *r = results; r != NULL; r = r->next) {
+        String hostName = (r->hostname != NULL) ? String(r->hostname) : "";
+        String sessName = (r->instance_name != NULL) ? String(r->instance_name) : "";
+        String ipStr = "";
+        for (mdns_ip_addr_t *a = r->addr; a != NULL; a = a->next) {
+          if (a->addr.type == ESP_IPADDR_TYPE_V4) {
+            ipStr = IPAddress(a->addr.u_addr.ip4.addr).toString();
+            break;
+          }
+        }
+        if (ipStr.length() == 0 && hostName.length() > 0) {
+          ipStr = lookupHostIp(hostName);
+          if (ipStr.length() == 0) {
+            String bareHost = hostName;
+            bareHost.trim();
+            if (bareHost.endsWith(".")) bareHost.remove(bareHost.length() - 1);
+            if (bareHost.endsWith(".local") || bareHost.endsWith(".LOCAL")) {
+              bareHost = bareHost.substring(0, bareHost.length() - 6);
+            }
+            IPAddress resolved = MDNS.queryHost(bareHost.c_str(), 450);
+            if (resolved != IPAddress(0, 0, 0, 0)) {
+              ipStr = resolved.toString();
+              cacheHostIp(hostName, ipStr);
+            }
+          }
+        }
+        if (ipStr.length() == 0) continue;
+        uint16_t p = r->port;
+        if (ipStr == myIp && (p == activeRtpMidiBoundPort || p == activeMtcBoundPort)) continue;
+
+        String roleTag = "";
+        for (size_t t = 0; t < r->txt_count; t++) {
+          if (r->txt[t].key != NULL && strcmp(r->txt[t].key, "role") == 0 && r->txt[t].value != NULL) {
+            roleTag = String(r->txt[t].value);
+          }
+        }
+        addDiscoveredMidiPeer(sessName, hostName, ipStr, p, roleTag);
+      }
+    }
+    if (results != NULL) mdns_query_results_free(results);
+    if (pass == 0) vTaskDelay(pdMS_TO_TICKS(40));
+  }
+  logger(String("[AppleMIDI] mDNS discovery complete: found ") + String(discoveredMidiCount) + " endpoint(s).", "info");
 }
 
 void registerAppleMidiMDNS() {
@@ -1529,6 +1726,9 @@ void registerAppleMidiMDNS() {
 }
 
 void startMidiReceivers() {
+  if (rtpmidi_local_ssrc == 0) rtpmidi_local_ssrc = generateAppleMidiSSRC(0x41544F4D);
+  if (mtc_local_ssrc == 0) mtc_local_ssrc = generateAppleMidiSSRC(0x4D544331);
+
   uint16_t desiredTallyPort = (isRTPMidi() || isMSCRTPMidi()) ? (uint16_t)(isMSCRTPMidi() ? msc_rtpmidi_port : rtpmidi_port) : 0;
   if (desiredTallyPort > 0) {
     if (activeRtpMidiBoundPort != desiredTallyPort) {
@@ -1537,12 +1737,17 @@ void startMidiReceivers() {
       rtpMidiCtrlUdp.begin(desiredTallyPort);
       rtpMidiDataUdp.begin(desiredTallyPort + 1);
       activeRtpMidiBoundPort = desiredTallyPort;
+      rtpmidi_ctrl_connected = false;
+      rtpmidi_data_connected = false;
+      rtpmidi_session_connected = false;
       logger("[rtpMIDI] Tally/MSC receiver active on Ctrl:" + String(desiredTallyPort) + " / Data:" + String(desiredTallyPort + 1), "info");
     }
   } else if (activeRtpMidiBoundPort > 0) {
     rtpMidiCtrlUdp.stop();
     rtpMidiDataUdp.stop();
     activeRtpMidiBoundPort = 0;
+    rtpmidi_ctrl_connected = false;
+    rtpmidi_data_connected = false;
     rtpmidi_session_connected = false;
   }
 
@@ -1555,13 +1760,20 @@ void startMidiReceivers() {
       mtcCtrlUdp.begin((uint16_t)mtc_rtpmidi_port);
       mtcDataUdp.begin((uint16_t)mtc_rtpmidi_port + 1);
       activeMtcBoundPort = (uint16_t)mtc_rtpmidi_port;
+      mtc_ctrl_connected = false;
+      mtc_data_connected = false;
+      mtc_session_connected = false;
       logger("[MTC rtpMIDI] Separate MTC receiver active on Ctrl:" + String(mtc_rtpmidi_port) + " / Data:" + String(mtc_rtpmidi_port + 1), "info");
     }
   } else if (activeMtcBoundPort > 0) {
     mtcCtrlUdp.stop();
     mtcDataUdp.stop();
     activeMtcBoundPort = 0;
-    if (!mtc_reader_enabled) mtc_session_connected = false;
+    if (!mtc_reader_enabled) {
+      mtc_ctrl_connected = false;
+      mtc_data_connected = false;
+      mtc_session_connected = false;
+    }
   }
 
   registerAppleMidiMDNS();
@@ -1570,29 +1782,58 @@ void startMidiReceivers() {
 void connectConfiguredMidiPeers() {
   if (!networkConnected) return;
   if ((isRTPMidi() || isMSCRTPMidi()) && rtpmidi_peer_host.length() > 0 && activeRtpMidiBoundPort > 0) {
+    if (rtpmidi_session_connected && rtpmidi_peer_ip != IPAddress(0, 0, 0, 0)) {
+      sendAppleMidiBye(rtpMidiDataUdp, rtpmidi_peer_ip, rtpmidi_peer_data_port, rtpmidi_local_ssrc);
+      sendAppleMidiBye(rtpMidiCtrlUdp, rtpmidi_peer_ip, rtpmidi_peer_ctrl_port, rtpmidi_local_ssrc);
+    }
+    rtpmidi_local_ssrc = generateAppleMidiSSRC(0x41544F4D);
+    rtpmidi_ctrl_connected = false;
+    rtpmidi_data_connected = false;
+    rtpmidi_session_connected = false;
+    rtpmidi_data_in_retries = 0;
     IPAddress targetIP = resolveMidiHost(rtpmidi_peer_host);
     if (targetIP != IPAddress(0, 0, 0, 0)) {
       String sess = rtpmidi_session_name.length() > 0 ? rtpmidi_session_name : listenerDeviceName;
-      uint32_t ssrc = isMSCRTPMidi() ? 0x4D534331 : 0x41544F4D; // "MSC1" or "ATOM"
-      sendAppleMidiInvite(rtpMidiCtrlUdp, targetIP, (uint16_t)rtpmidi_peer_port, ssrc, sess);
+      rtpmidi_peer_ip = targetIP;
+      rtpmidi_peer_ctrl_port = (uint16_t)rtpmidi_peer_port;
+      rtpmidi_peer_data_port = (uint16_t)(rtpmidi_peer_port + 1);
+      sendAppleMidiInvite(rtpMidiCtrlUdp, targetIP, (uint16_t)rtpmidi_peer_port, rtpmidi_local_ssrc, sess);
     }
   }
   if (mtc_reader_enabled && mtc_peer_host.length() > 0) {
+    if (mtc_session_connected && mtc_peer_ip != IPAddress(0, 0, 0, 0)) {
+      sendAppleMidiBye(mtcDataUdp, mtc_peer_ip, mtc_peer_data_port, mtc_local_ssrc);
+      sendAppleMidiBye(mtcCtrlUdp, mtc_peer_ip, mtc_peer_ctrl_port, mtc_local_ssrc);
+    }
+    mtc_local_ssrc = generateAppleMidiSSRC(0x4D544331);
+    mtc_ctrl_connected = false;
+    mtc_data_connected = false;
+    mtc_session_connected = false;
+    mtc_data_in_retries = 0;
+    mtc_ck_warmup_left = 0;
+    mtc_rx_pkt_count = 0;
+    mtc_rx_qf_count = 0;
+    mtc_rx_sysex_count = 0;
+    mtc_qframe_mask = 0;
     IPAddress targetIP = resolveMidiHost(mtc_peer_host);
     if (targetIP != IPAddress(0, 0, 0, 0)) {
       String sess = mtc_session_name.length() > 0 ? mtc_session_name : (listenerDeviceName + "-MTC");
+      mtc_peer_ip = targetIP;
+      mtc_peer_ctrl_port = (uint16_t)mtc_peer_port;
+      mtc_peer_data_port = (uint16_t)(mtc_peer_port + 1);
       if (activeMtcBoundPort > 0) {
-        sendAppleMidiInvite(mtcCtrlUdp, targetIP, (uint16_t)mtc_peer_port, 0x4D544331, sess);
+        sendAppleMidiInvite(mtcCtrlUdp, targetIP, (uint16_t)mtc_peer_port, mtc_local_ssrc, sess);
       } else if (activeRtpMidiBoundPort > 0 && (uint16_t)mtc_rtpmidi_port == activeRtpMidiBoundPort) {
-        sendAppleMidiInvite(rtpMidiCtrlUdp, targetIP, (uint16_t)mtc_peer_port, 0x4D544331, sess);
+        sendAppleMidiInvite(rtpMidiCtrlUdp, targetIP, (uint16_t)mtc_peer_port, mtc_local_ssrc, sess);
       }
     }
   }
 }
 
 bool handleAppleMidiControl(WiFiUDP& sock, WiFiUDP* dataCompanionSock, uint8_t* buf, int len, IPAddress remoteIP, uint16_t remotePort,
-                            uint32_t localSSRC, const String& sessName, bool& sessionConnected,
-                            String& lastSender, IPAddress& peerIp, uint16_t& peerPort, unsigned long& lastCkMs, bool isDataPort) {
+                            uint32_t localSSRC, const String& sessName, bool& sessionConnected, bool& ctrlConnected, bool& dataConnected,
+                            String& lastSender, IPAddress& peerIp, uint16_t& peerCtrlPort, uint16_t& peerDataPort,
+                            unsigned long& lastCkMs, unsigned long& lastDataInMs, uint8_t& dataInRetries, uint8_t* ckWarmupLeft, bool isDataPort) {
   if (len < 4 || buf[0] != 0xFF || buf[1] != 0xFF) return false;
 
   auto extractPeerName = [&]() -> String {
@@ -1628,35 +1869,57 @@ bool handleAppleMidiControl(WiFiUDP& sock, WiFiUDP* dataCompanionSock, uint8_t* 
     sock.beginPacket(remoteIP, remotePort);
     sock.write(okResp, okLen);
     sock.endPacket();
-    sessionConnected = true;
-    lastSender = (remoteName.length() > 0 ? (remoteName + " @ ") : String("")) + remoteIP.toString() + ":" + String(remotePort);
     peerIp = remoteIP;
-    peerPort = isDataPort ? remotePort : (remotePort + 1);
+    if (!isDataPort) {
+      ctrlConnected = true;
+      peerCtrlPort = remotePort;
+      peerDataPort = remotePort + 1;
+    } else {
+      dataConnected = true;
+      peerDataPort = remotePort;
+      if (peerCtrlPort == 0 && remotePort > 0) peerCtrlPort = remotePort - 1;
+    }
+    sessionConnected = (ctrlConnected && dataConnected);
+    lastSender = (remoteName.length() > 0 ? (remoteName + " @ ") : String("")) + remoteIP.toString() + ":" + String(remotePort);
     lastCkMs = millis();
-    logger(String("[AppleMIDI] Accepted IN from '") + (remoteName.length() > 0 ? remoteName : remoteIP.toString()) + "' -> " + remoteIP.toString() + ":" + String(remotePort), "info");
+    logger(String("[AppleMIDI] Accepted ") + (isDataPort ? "Data" : "Ctrl") + " IN from '" + (remoteName.length() > 0 ? remoteName : remoteIP.toString()) + "' -> " + remoteIP.toString() + ":" + String(remotePort), "info");
     return true;
   } else if (buf[2] == 'O' && buf[3] == 'K' && len >= 16) {
     String remoteName = extractPeerName();
     lastSender = (remoteName.length() > 0 ? (remoteName + " @ ") : String("")) + remoteIP.toString() + ":" + String(remotePort);
     peerIp = remoteIP;
     if (!isDataPort) {
-      // RFC 6295 Initiator Step 2: Once Control OK arrives, we MUST also send IN on the Data socket (remotePort + 1)
-      peerPort = remotePort + 1;
+      // RFC 6295 Initiator Step 2: Control OK confirmed; now initiate Data socket (remotePort + 1)
+      ctrlConnected = true;
+      peerCtrlPort = remotePort;
+      peerDataPort = remotePort + 1;
+      dataInRetries = 0;
+      lastDataInMs = millis();
       if (dataCompanionSock != nullptr) {
-        sendAppleMidiInvite(*dataCompanionSock, remoteIP, remotePort + 1, localSSRC, sessName);
+        sendAppleMidiInvite(*dataCompanionSock, remoteIP, peerDataPort, localSSRC, sessName);
       }
-      sessionConnected = true;
-      logger(String("[AppleMIDI] Control OK from ") + lastSender + " -> opening Data channel :" + String(remotePort + 1), "info");
+      logger(String("[AppleMIDI] Control OK from ") + lastSender + " -> inviting Data :" + String(peerDataPort), "info");
     } else {
-      // Data channel confirmed: send initial CK0 clock sync to complete AppleMIDI session lock
-      peerPort = remotePort;
+      // RFC 6295 Step 3: Data channel locked; send initial CK0 + schedule warmup CK0s so peers compute RTT/offset fast
+      dataConnected = true;
+      peerDataPort = remotePort;
+      if (peerCtrlPort == 0 && remotePort > 0) peerCtrlPort = remotePort - 1;
       sessionConnected = true;
       lastCkMs = millis();
+      if (ckWarmupLeft != nullptr) *ckWarmupLeft = 2;
       sendAppleMidiClockSync(sock, remoteIP, remotePort, localSSRC);
-      logger(String("[AppleMIDI] Data OK from ") + lastSender + " -> sent initial CK0 sync", "info");
+      logger(String("[AppleMIDI] Data OK from ") + lastSender + " -> Session Locked & CK0 sent", "info");
     }
     return true;
+  } else if (buf[2] == 'N' && buf[3] == 'O') {
+    ctrlConnected = false;
+    dataConnected = false;
+    sessionConnected = false;
+    logger(String("[AppleMIDI] Invitation rejected (NO) by ") + remoteIP.toString() + ":" + String(remotePort), "error");
+    return true;
   } else if (buf[2] == 'B' && buf[3] == 'Y') {
+    ctrlConnected = false;
+    dataConnected = false;
     sessionConnected = false;
     logger(String("[AppleMIDI] Session ended (BY) by ") + remoteIP.toString(), "info");
     return true;
@@ -1683,17 +1946,25 @@ bool handleAppleMidiControl(WiFiUDP& sock, WiFiUDP* dataCompanionSock, uint8_t* 
     }
     if (isDataPort) {
       lastCkMs = millis();
+      // If peer already initiated CK on our Data port, mark Data channel active
+      if (!dataConnected) {
+        dataConnected = true;
+        peerIp = remoteIP;
+        peerDataPort = remotePort;
+        if (ctrlConnected) sessionConnected = true;
+      }
     }
     return true;
   }
   return true;
 }
 
-void extractMidiPayloadRange(uint8_t* buf, int len, int& startIdx, int& endIdx, bool& isRtp) {
+void extractMidiPayloadRange(uint8_t* buf, int len, int& startIdx, int& endIdx, bool& isRtp, uint8_t* outCmdHdr, uint16_t* outSeq) {
   // RFC 6295 RTP-MIDI packet: V=2 (0x80), dynamic PT (96..127, typically 97 = 0x61), 12-byte RTP header + optional CSRC/ext + MIDI Command Section
   uint8_t pt = (len >= 2) ? (buf[1] & 0x7F) : 0;
   if (len >= 13 && (buf[0] & 0xC0) == 0x80 && pt >= 96 && pt <= 127) {
     isRtp = true;
+    if (outSeq != nullptr) *outSeq = ((uint16_t)buf[2] << 8) | buf[3];
     int csrcCount = buf[0] & 0x0F;
     int idx = 12 + csrcCount * 4;
     if ((buf[0] & 0x10) != 0) { // Optional RFC 3550 Header Extension (X bit)
@@ -1707,6 +1978,7 @@ void extractMidiPayloadRange(uint8_t* buf, int len, int& startIdx, int& endIdx, 
     // Bit 7 (0x80): B = long 2-byte header, Bit 6 (0x40): J = Recovery Journal follows MIDI list,
     // Bit 5 (0x20): Z = Delta-Time precedes first MIDI command, Bit 4 (0x10): P = Phantom status
     uint8_t cmdHdr = buf[idx];
+    if (outCmdHdr != nullptr) *outCmdHdr = cmdHdr;
     bool longHdr = (cmdHdr & 0x80) != 0;
     bool hasFirstDelta = (cmdHdr & 0x20) != 0;
     int midiLen = 0;
@@ -1728,6 +2000,7 @@ void extractMidiPayloadRange(uint8_t* buf, int len, int& startIdx, int& endIdx, 
     return;
   }
   isRtp = false;
+  if (outCmdHdr != nullptr) *outCmdHdr = 0;
   startIdx = 0;
   endIdx = len; // Raw MIDI-over-UDP fallback
 }
@@ -1739,8 +2012,9 @@ int extractMidiPayloadOffset(uint8_t* buf, int len) {
   return startIdx;
 }
 
-void parseMtcMidiBytes(uint8_t* buf, int endIdx, int startIdx, bool isRtp) {
-  uint8_t runningStatus = 0;
+void parseMtcMidiBytes(uint8_t* buf, int endIdx, int startIdx, bool isRtp, uint8_t cmdHdr, uint8_t* sessionRunningStatus) {
+  // RFC 6295 Bit 4 (0x10) P=1 means first command reuses previous packet's running status
+  uint8_t runningStatus = (isRtp && (cmdHdr & 0x10) != 0 && sessionRunningStatus != nullptr) ? *sessionRunningStatus : 0;
   int i = startIdx;
   while (i < endIdx) {
     uint8_t b = buf[i];
@@ -1749,6 +2023,7 @@ void parseMtcMidiBytes(uint8_t* buf, int endIdx, int startIdx, bool isRtp) {
     if (b == 0xF1 && i + 1 < endIdx) {
       // MTC Quarter-Frame Message (0xF1 <piece<<4 | nibble>)
       runningStatus = 0;
+      mtc_rx_qf_count++;
       uint8_t qData = buf[i + 1];
       uint8_t piece = (qData >> 4) & 0x07;
       uint8_t val = qData & 0x0F;
@@ -1769,13 +2044,17 @@ void parseMtcMidiBytes(uint8_t* buf, int endIdx, int startIdx, bool isRtp) {
         char tcBuf[16];
         snprintf(tcBuf, sizeof(tcBuf), "%02d:%02d:%02d:%02d", hours, minutes, seconds, frames);
         bool firstLock = (mtc_timecode_str == "--:--:--:--");
-        mtc_timecode_str = String(tcBuf);
+        String newTc = String(tcBuf);
+        if (newTc != mtc_timecode_str) {
+          mtc_timecode_str = newTc;
+          mtcDisplayDirty = true;
+        }
         lastMTCTime = millis();
         if (firstLock) {
+          mtcDisplayDirty = true;
           wakeDisplayFromDim();
           logger("[MTC] Locked SMPTE Quarter-Frame Timecode: " + mtc_timecode_str, "info");
         }
-        if (mtc_reader_enabled && currentScreen == 0) renderScreen();
       }
       i += 2;
       parsedCmd = true;
@@ -1785,6 +2064,7 @@ void parseMtcMidiBytes(uint8_t* buf, int endIdx, int startIdx, bool isRtp) {
       while (sysexEnd < endIdx && buf[sysexEnd] != 0xF7) sysexEnd++;
       if (i + 8 < endIdx && buf[i + 1] == 0x7F && buf[i + 3] == 0x01 && buf[i + 4] == 0x01) {
         // MTC Full-Frame SysEx Message: F0 7F <chan> 01 01 hr mn sc fr F7
+        mtc_rx_sysex_count++;
         int hours   = buf[i + 5] & 0x1F;
         mtc_fps_type = (buf[i + 5] >> 5) & 0x03;
         int minutes = buf[i + 6];
@@ -1794,19 +2074,23 @@ void parseMtcMidiBytes(uint8_t* buf, int endIdx, int startIdx, bool isRtp) {
         char tcBuf[16];
         snprintf(tcBuf, sizeof(tcBuf), "%02d:%02d:%02d:%02d", hours, minutes, seconds, frames);
         bool firstLock = (mtc_timecode_str == "--:--:--:--");
-        mtc_timecode_str = String(tcBuf);
+        String newTc = String(tcBuf);
+        if (newTc != mtc_timecode_str) {
+          mtc_timecode_str = newTc;
+          mtcDisplayDirty = true;
+        }
         lastMTCTime = millis();
         if (firstLock) {
+          mtcDisplayDirty = true;
           wakeDisplayFromDim();
           logger("[MTC] Locked SMPTE Full-Frame Timecode: " + mtc_timecode_str, "info");
         }
-        if (mtc_reader_enabled && currentScreen == 0) renderScreen();
       }
       i = (sysexEnd < endIdx) ? (sysexEnd + 1) : endIdx;
       parsedCmd = true;
     } else if ((b & 0x80) != 0 && b < 0xF0) {
-      runningStatus = b & 0xF0;
-      int dataBytes = (runningStatus == 0xC0 || runningStatus == 0xD0) ? 1 : 2;
+      runningStatus = b;
+      int dataBytes = ((b & 0xF0) == 0xC0 || (b & 0xF0) == 0xD0) ? 1 : 2;
       i = min(endIdx, i + 1 + dataBytes);
       parsedCmd = true;
     } else if (b == 0xF2) {
@@ -1825,8 +2109,8 @@ void parseMtcMidiBytes(uint8_t* buf, int endIdx, int startIdx, bool isRtp) {
       // System Real-Time (1 byte, does not cancel running status)
       i += 1;
       parsedCmd = true;
-    } else if (runningStatus >= 0x80 && runningStatus < 0xF0) {
-      int dataBytes = (runningStatus == 0xC0 || runningStatus == 0xD0) ? 1 : 2;
+    } else if ((runningStatus & 0xF0) >= 0x80 && (runningStatus & 0xF0) < 0xF0) {
+      int dataBytes = ((runningStatus & 0xF0) == 0xC0 || (runningStatus & 0xF0) == 0xD0) ? 1 : 2;
       i = min(endIdx, i + dataBytes);
       parsedCmd = true;
     } else {
@@ -1839,6 +2123,7 @@ void parseMtcMidiBytes(uint8_t* buf, int endIdx, int startIdx, bool isRtp) {
       if (i < endIdx) i++;
     }
   }
+  if (sessionRunningStatus != nullptr) *sessionRunningStatus = runningStatus;
 }
 
 void parseTallyMidiBytes(uint8_t* buf, int endIdx, int startIdx) {
@@ -1915,9 +2200,9 @@ void processRTPMidiPacket(uint8_t* buf, int len, IPAddress remoteIP, uint16_t re
 
 void processTallyMidiReceivers() {
   if (activeRtpMidiBoundPort == 0) return;
-  uint8_t buf[512];
+  if (rtpmidi_local_ssrc == 0) rtpmidi_local_ssrc = generateAppleMidiSSRC(0x41544F4D);
+  uint8_t buf[1460];
   String sess = rtpmidi_session_name.length() > 0 ? rtpmidi_session_name : listenerDeviceName;
-  uint32_t ssrc = isMSCRTPMidi() ? 0x4D534331 : 0x41544F4D; // "MSC1" or "ATOM"
 
   // Control Port (e.g. 5004)
   int pktSize = rtpMidiCtrlUdp.parsePacket();
@@ -1925,8 +2210,9 @@ void processTallyMidiReceivers() {
     int len = rtpMidiCtrlUdp.read(buf, sizeof(buf));
     if (len > 0) {
       handleAppleMidiControl(rtpMidiCtrlUdp, &rtpMidiDataUdp, buf, len, rtpMidiCtrlUdp.remoteIP(), rtpMidiCtrlUdp.remotePort(),
-                             ssrc, sess, rtpmidi_session_connected, rtpmidi_last_sender,
-                             rtpmidi_peer_ip, rtpmidi_peer_data_port, rtpmidi_last_ck_ms, false);
+                             rtpmidi_local_ssrc, sess, rtpmidi_session_connected, rtpmidi_ctrl_connected, rtpmidi_data_connected,
+                             rtpmidi_last_sender, rtpmidi_peer_ip, rtpmidi_peer_ctrl_port, rtpmidi_peer_data_port,
+                             rtpmidi_last_ck_ms, rtpmidi_last_data_in_ms, rtpmidi_data_in_retries, nullptr, false);
     }
     pktSize = rtpMidiCtrlUdp.parsePacket();
   }
@@ -1937,37 +2223,65 @@ void processTallyMidiReceivers() {
     int len = rtpMidiDataUdp.read(buf, sizeof(buf));
     if (len > 0) {
       if (!handleAppleMidiControl(rtpMidiDataUdp, nullptr, buf, len, rtpMidiDataUdp.remoteIP(), rtpMidiDataUdp.remotePort(),
-                                  ssrc, sess, rtpmidi_session_connected, rtpmidi_last_sender,
-                                  rtpmidi_peer_ip, rtpmidi_peer_data_port, rtpmidi_last_ck_ms, true)) {
+                                  rtpmidi_local_ssrc, sess, rtpmidi_session_connected, rtpmidi_ctrl_connected, rtpmidi_data_connected,
+                                  rtpmidi_last_sender, rtpmidi_peer_ip, rtpmidi_peer_ctrl_port, rtpmidi_peer_data_port,
+                                  rtpmidi_last_ck_ms, rtpmidi_last_data_in_ms, rtpmidi_data_in_retries, nullptr, true)) {
         if (isMSCRTPMidi()) {
           processMSCRTPMidiPacket(buf, len, rtpMidiDataUdp.remoteIP(), rtpMidiDataUdp.remotePort());
         } else {
           processRTPMidiPacket(buf, len, rtpMidiDataUdp.remoteIP(), rtpMidiDataUdp.remotePort());
         }
+        int startIdx = 0, endIdx = len;
+        bool isRtp = false;
+        uint8_t cmdHdr = 0;
+        uint16_t seq = 0;
+        extractMidiPayloadRange(buf, len, startIdx, endIdx, isRtp, &cmdHdr, &seq);
+        if (isRtp) {
+          rtpmidi_last_seq = seq;
+          rtpmidi_rs_pending = true;
+        }
         // Fallback if user intentionally matched MTC port to active tally port
-        if (mtc_reader_enabled && activeMtcBoundPort == 0) {
-          int startIdx = 0, endIdx = len;
-          bool isRtp = false;
-          extractMidiPayloadRange(buf, len, startIdx, endIdx, isRtp);
-          if (startIdx < endIdx) parseMtcMidiBytes(buf, endIdx, startIdx, isRtp);
+        if (mtc_reader_enabled && activeMtcBoundPort == 0 && startIdx < endIdx) {
+          mtc_rx_pkt_count++;
+          parseMtcMidiBytes(buf, endIdx, startIdx, isRtp, cmdHdr, &rtpmidi_running_status);
         }
       }
     }
     pktSize = rtpMidiDataUdp.parsePacket();
   }
 
-  // Periodic AppleMIDI CK0 keepalive every 10s
-  if (rtpmidi_session_connected && rtpmidi_peer_ip != IPAddress(0, 0, 0, 0) && (millis() - rtpmidi_last_ck_ms >= 10000UL)) {
+  // Retry Data IN if Control OK succeeded but Data OK hasn't responded yet
+  if (rtpmidi_ctrl_connected && !rtpmidi_data_connected && rtpmidi_peer_ip != IPAddress(0, 0, 0, 0) &&
+      rtpmidi_data_in_retries < 5 && (millis() - rtpmidi_last_data_in_ms >= 1200UL)) {
+    rtpmidi_last_data_in_ms = millis();
+    rtpmidi_data_in_retries++;
+    sendAppleMidiInvite(rtpMidiDataUdp, rtpmidi_peer_ip, rtpmidi_peer_data_port, rtpmidi_local_ssrc, sess);
+  }
+
+  // Periodic AppleMIDI RS Receiver Feedback (250ms) + CK0 keepalive (10s)
+  if (rtpmidi_rs_pending && rtpmidi_peer_ip != IPAddress(0, 0, 0, 0) && (millis() - rtpmidi_last_rs_ms >= 250UL)) {
+    rtpmidi_rs_pending = false;
+    rtpmidi_last_rs_ms = millis();
+    sendAppleMidiReceiverFeedback(rtpMidiCtrlUdp, rtpmidi_peer_ip, rtpmidi_peer_ctrl_port, rtpmidi_local_ssrc, rtpmidi_last_seq);
+  }
+  if (rtpmidi_data_connected && rtpmidi_peer_ip != IPAddress(0, 0, 0, 0) && (millis() - rtpmidi_last_ck_ms >= 10000UL)) {
     rtpmidi_last_ck_ms = millis();
-    sendAppleMidiClockSync(rtpMidiDataUdp, rtpmidi_peer_ip, rtpmidi_peer_data_port, ssrc);
+    sendAppleMidiClockSync(rtpMidiDataUdp, rtpmidi_peer_ip, rtpmidi_peer_data_port, rtpmidi_local_ssrc);
   }
 }
 
 void processMtcMidiReceivers() {
-  if (!mtc_reader_enabled || activeMtcBoundPort == 0) return;
-  uint8_t buf[512];
+  if (!mtc_reader_enabled || activeMtcBoundPort == 0) {
+    if (mtcDisplayDirty && (millis() - lastMtcRenderMs >= 35UL)) {
+      mtcDisplayDirty = false;
+      lastMtcRenderMs = millis();
+      if (currentScreen == 0) renderScreen();
+    }
+    return;
+  }
+  if (mtc_local_ssrc == 0) mtc_local_ssrc = generateAppleMidiSSRC(0x4D544331);
+  uint8_t buf[1460];
   String sess = mtc_session_name.length() > 0 ? mtc_session_name : (listenerDeviceName + "-MTC");
-  const uint32_t mtcSSRC = 0x4D544331; // "MTC1"
 
   // Dedicated MTC Control Port (e.g. 5006)
   int pktSize = mtcCtrlUdp.parsePacket();
@@ -1975,8 +2289,9 @@ void processMtcMidiReceivers() {
     int len = mtcCtrlUdp.read(buf, sizeof(buf));
     if (len > 0) {
       handleAppleMidiControl(mtcCtrlUdp, &mtcDataUdp, buf, len, mtcCtrlUdp.remoteIP(), mtcCtrlUdp.remotePort(),
-                             mtcSSRC, sess, mtc_session_connected, mtc_last_sender,
-                             mtc_peer_ip, mtc_peer_data_port, mtc_last_ck_ms, false);
+                             mtc_local_ssrc, sess, mtc_session_connected, mtc_ctrl_connected, mtc_data_connected,
+                             mtc_last_sender, mtc_peer_ip, mtc_peer_ctrl_port, mtc_peer_data_port,
+                             mtc_last_ck_ms, mtc_last_data_in_ms, mtc_data_in_retries, &mtc_ck_warmup_left, false);
     }
     pktSize = mtcCtrlUdp.parsePacket();
   }
@@ -1987,21 +2302,94 @@ void processMtcMidiReceivers() {
     int len = mtcDataUdp.read(buf, sizeof(buf));
     if (len > 0) {
       if (!handleAppleMidiControl(mtcDataUdp, nullptr, buf, len, mtcDataUdp.remoteIP(), mtcDataUdp.remotePort(),
-                                  mtcSSRC, sess, mtc_session_connected, mtc_last_sender,
-                                  mtc_peer_ip, mtc_peer_data_port, mtc_last_ck_ms, true)) {
+                                  mtc_local_ssrc, sess, mtc_session_connected, mtc_ctrl_connected, mtc_data_connected,
+                                  mtc_last_sender, mtc_peer_ip, mtc_peer_ctrl_port, mtc_peer_data_port,
+                                  mtc_last_ck_ms, mtc_last_data_in_ms, mtc_data_in_retries, &mtc_ck_warmup_left, true)) {
+        mtc_rx_pkt_count++;
         int startIdx = 0, endIdx = len;
         bool isRtp = false;
-        extractMidiPayloadRange(buf, len, startIdx, endIdx, isRtp);
-        if (startIdx < endIdx) parseMtcMidiBytes(buf, endIdx, startIdx, isRtp);
+        uint8_t cmdHdr = 0;
+        uint16_t seq = 0;
+        extractMidiPayloadRange(buf, len, startIdx, endIdx, isRtp, &cmdHdr, &seq);
+        if (isRtp) {
+          mtc_last_seq = seq;
+          mtc_rs_pending = true;
+          if (mtc_peer_ip == IPAddress(0, 0, 0, 0)) mtc_peer_ip = mtcDataUdp.remoteIP();
+        }
+        // Record compact header telemetry & log first few MIDI packets to Serial for instant wire diagnosis
+        if (mtc_rx_pkt_count <= 5 || (mtc_rx_pkt_count % 250 == 1)) {
+          char hexSnap[48];
+          int pos = 0;
+          int lim = min(len, 18);
+          for (int k = 0; k < lim && pos < 42; k++) {
+            pos += snprintf(hexSnap + pos, sizeof(hexSnap) - pos, "%02X ", buf[k]);
+          }
+          mtc_last_rtp_diag = String(isRtp ? "RTP " : "RAW ") + "L=" + String(len) + " [" + String(startIdx) + ".." + String(endIdx) + ") H=" + String(hexSnap);
+          if (mtc_rx_pkt_count <= 5) {
+            logger("[MTC RX #" + String(mtc_rx_pkt_count) + "] " + mtc_last_rtp_diag, "info");
+          }
+        }
+        if (startIdx < endIdx) {
+          parseMtcMidiBytes(buf, endIdx, startIdx, isRtp, cmdHdr, &mtc_running_status);
+        }
       }
     }
     pktSize = mtcDataUdp.parsePacket();
   }
 
-  // Periodic AppleMIDI CK0 clock sync keepalive every 10s so rtpMIDI/HAPI/macOS keeps streaming MTC
-  if (mtc_session_connected && mtc_peer_ip != IPAddress(0, 0, 0, 0) && (millis() - mtc_last_ck_ms >= 10000UL)) {
+  // Deferred LCD refresh (~28 Hz max) AFTER full UDP socket drain so SPI transfers never cause LwIP queue drops
+  if (mtcDisplayDirty && currentScreen == 0 && (millis() - lastMtcRenderMs >= 35UL)) {
+    mtcDisplayDirty = false;
+    lastMtcRenderMs = millis();
+    renderScreen();
+  }
+
+  // Retry Data IN automatically if Control OK succeeded but Data OK packet was missed or delayed
+  if (mtc_ctrl_connected && !mtc_data_connected && mtc_peer_ip != IPAddress(0, 0, 0, 0) &&
+      mtc_data_in_retries < 5 && (millis() - mtc_last_data_in_ms >= 1200UL)) {
+    mtc_last_data_in_ms = millis();
+    mtc_data_in_retries++;
+    sendAppleMidiInvite(mtcDataUdp, mtc_peer_ip, mtc_peer_data_port, mtc_local_ssrc, sess);
+  }
+
+  // Send RFC 6295 RS Receiver Feedback on Control port every 250ms while streaming (keeps Logic/HAPI journals clean!)
+  if (mtc_rs_pending && mtc_peer_ip != IPAddress(0, 0, 0, 0) && (millis() - mtc_last_rs_ms >= 250UL)) {
+    mtc_rs_pending = false;
+    mtc_last_rs_ms = millis();
+    sendAppleMidiReceiverFeedback(mtcCtrlUdp, mtc_peer_ip, mtc_peer_ctrl_port, mtc_local_ssrc, mtc_last_seq);
+  }
+
+  // Fast initial CK0 warmup (1.2s) then 10s CK0 keepalive on Data port
+  unsigned long ckInterval = (mtc_ck_warmup_left > 0) ? 1200UL : 10000UL;
+  if (mtc_data_connected && mtc_peer_ip != IPAddress(0, 0, 0, 0) && (millis() - mtc_last_ck_ms >= ckInterval)) {
     mtc_last_ck_ms = millis();
-    sendAppleMidiClockSync(mtcDataUdp, mtc_peer_ip, mtc_peer_data_port, mtcSSRC);
+    if (mtc_ck_warmup_left > 0) mtc_ck_warmup_left--;
+    sendAppleMidiClockSync(mtcDataUdp, mtc_peer_ip, mtc_peer_data_port, mtc_local_ssrc);
+  }
+
+  // Periodic 15s auto-reinvite if configured peer has not locked Ctrl+Data yet (e.g. peer booted after AtomS3R)
+  static unsigned long lastMtcAutoReinviteMs = 0;
+  if (networkConnected && mtc_peer_host.length() > 0 && !mtc_data_connected &&
+      (millis() - lastMtcAutoReinviteMs >= 15000UL)) {
+    lastMtcAutoReinviteMs = millis();
+    if (!mtc_ctrl_connected || mtc_data_in_retries >= 5) {
+      IPAddress targetIP = mtc_peer_ip;
+      if (targetIP == IPAddress(0, 0, 0, 0)) {
+        if (!targetIP.fromString(mtc_peer_host)) {
+          targetIP = resolveMidiHost(mtc_peer_host);
+        }
+      }
+      if (targetIP != IPAddress(0, 0, 0, 0)) {
+        mtc_peer_ip = targetIP;
+        mtc_peer_ctrl_port = (uint16_t)mtc_peer_port;
+        mtc_peer_data_port = (uint16_t)(mtc_peer_port + 1);
+        mtc_ctrl_connected = false;
+        mtc_data_connected = false;
+        mtc_session_connected = false;
+        mtc_data_in_retries = 0;
+        sendAppleMidiInvite(mtcCtrlUdp, mtc_peer_ip, mtc_peer_ctrl_port, mtc_local_ssrc, sess);
+      }
+    }
   }
 }
 
@@ -4675,12 +5063,13 @@ void setupWebServer() {
                "<label>Remote Target Control Port</label><input type='number' id='rtp_peer_port' value='");
     rHtml += String(rtpmidi_peer_port);
     rHtml += F("'></div>"
-               "<div class='card'><h2>2. Separate MTC Timecode Receiver &nbsp;<span class='badge ");
-    rHtml += mtc_session_connected ? "ok'>Connected: " + mtc_last_sender : "idle'>Independent Port";
-    rHtml += F("</span></h2><p style='font-size:12px;color:#cbd5e1;margin:0 0 8px 0;'>Live MTC: <strong style='color:#fbbf24;'>");
+               "<div class='card'><h2>2. Separate MTC Timecode Receiver &nbsp;<span id='mtc-badge' class='badge ");
+    rHtml += mtc_data_connected ? "ok'>Ctrl+Data Locked: " + mtc_last_sender : (mtc_ctrl_connected ? "idle'>Ctrl Only (Data Handshake...): " + mtc_last_sender : "idle'>Independent Port");
+    rHtml += F("</span></h2><p style='font-size:12px;color:#cbd5e1;margin:0 0 8px 0;'>Live MTC: <strong id='mtc-tc' style='color:#fbbf24;'>");
     rHtml += mtc_timecode_str;
-    rHtml += F("</strong> (Active across ALL 14 operating modes on its own UDP port &amp; mDNS instance)</p>"
-               "<div class='grid-2'><div><label>Enable MTC Reader</label><select id='mtc_en'>"
+    rHtml += F("</strong> &nbsp;|&nbsp; <span id='mtc-stats' style='color:#94a3b8;font-size:11px;'>RX Pkts: ");
+    rHtml += String(mtc_rx_pkt_count) + " (QF:" + String(mtc_rx_qf_count) + " SysEx:" + String(mtc_rx_sysex_count) + ")";
+    rHtml += F("</span></p><div class='grid-2'><div><label>Enable MTC Reader</label><select id='mtc_en'>"
                "<option value='1'"); if (mtc_reader_enabled) rHtml += F(" selected"); rHtml += F(">Enabled</option>"
                "<option value='0'"); if (!mtc_reader_enabled) rHtml += F(" selected"); rHtml += F(">Disabled</option></select></div>"
                "<div><label>MTC mDNS Session Name</label><input type='text' id='mtc_sess' value='");
@@ -4699,11 +5088,12 @@ void setupWebServer() {
                "<button type='submit' class='btn-save'>Save &amp; Restart rtpMIDI / MTC Receivers</button>"
                "<div id='midi-msg' style='margin-top:10px;font-size:13px;color:#34d399;'></div></div></form>"
                "<script>"
-               "async function discoverMidi(){const l=document.getElementById('midi-peers');l.innerHTML='Querying _apple-midi._udp via mDNS...';"
-               "try{const r=await fetch('/api/rtpmidi/discover');const p=await r.json();"
+               "async function discoverMidi(){const b=document.getElementById('mdns-btn'),l=document.getElementById('midi-peers');b.disabled=true;l.innerHTML='Scanning _apple-midi._udp (2-pass mDNS + A-record resolve)...';"
+               "try{await fetch('/api/rtpmidi/discover?start=1');let d=null;for(let i=0;i<20;i++){await new Promise(r=>setTimeout(r,350));const r=await fetch('/api/rtpmidi/discover?poll=1');d=await r.json();if(d&&!d.scanning)break;}"
+               "const p=(d&&d.peers)?d.peers:[];"
                "l.innerHTML=p.length?p.map(x=>`<div class='peer'><div><strong>${x.session||x.name||x.hostname}</strong> <span style='color:#cbd5e1;font-size:11px;'>${x.role?'['+x.role+']':''}</span><div style='color:#94a3b8;font-size:11px;'>Host: ${x.hostname||'unknown'} &bull; ${x.ip}:${x.port}</div></div>"
                "<div style='display:flex;gap:6px;'><button type='button' onclick=\"assignPeer('tally','${x.ip}',${x.port})\">Set Mode + Invite</button>"
-               "<button type='button' style='background:#d97706;' onclick=\"assignPeer('mtc','${x.ip}',${x.port})\">Set MTC + Invite</button></div></div>`).join(''):'No _apple-midi._udp services found.';}catch(e){l.innerHTML=e.message;}}"
+               "<button type='button' style='background:#d97706;' onclick=\"assignPeer('mtc','${x.ip}',${x.port})\">Set MTC + Invite</button></div></div>`).join(''):'No _apple-midi._udp services found.';}catch(e){l.innerHTML=e.message;}finally{b.disabled=false;}}"
                "async function assignPeer(role,ip,port){if(role==='tally'){document.getElementById('rtp_peer_host').value=ip;document.getElementById('rtp_peer_port').value=port;}else{document.getElementById('mtc_en').value='1';document.getElementById('mtc_peer_host').value=ip;document.getElementById('mtc_peer_port').value=port;}"
                "const f=new FormData();f.append('role',role);f.append('ip',ip);f.append('port',port);await fetch('/api/rtpmidi/invite',{method:'POST',body:f});document.getElementById('midi-msg').textContent='Invited '+ip+':'+port+' ('+role.toUpperCase()+')';}"
                "async function saveMidiCfg(e){e.preventDefault();const f=new FormData();"
@@ -4713,51 +5103,73 @@ void setupWebServer() {
                "f.append('mtc_mdns',document.getElementById('mtc_mdns').value);f.append('mtc_port',document.getElementById('mtc_port').value);"
                "f.append('mtc_peer_host',document.getElementById('mtc_peer_host').value);f.append('mtc_peer_port',document.getElementById('mtc_peer_port').value);"
                "await fetch('/api/rtpmidi/save',{method:'POST',body:f});document.getElementById('midi-msg').textContent='rtpMIDI & MTC settings saved and mDNS updated!';}"
+               "setInterval(async()=>{try{const r=await fetch('/api/rtpmidi/stats');const s=await r.json();if(s){document.getElementById('mtc-tc').textContent=s.mtcTimecode||'--:--:--:--';document.getElementById('mtc-stats').textContent='RX Pkts: '+s.rxPkts+' (QF:'+s.rxQf+' SysEx:'+s.rxSysex+')'+(s.lastDiag?' | '+s.lastDiag:'');const b=document.getElementById('mtc-badge');if(b){b.className='badge '+(s.dataConn?'ok':'idle');b.textContent=s.dataConn?('Ctrl+Data Locked: '+s.lastSender):(s.ctrlConn?('Ctrl Only (Retrying Data): '+s.lastSender):'Independent Port');}}}catch(e){}},1000);"
                "</script></body></html>");
     request->send(200, "text/html", rHtml);
   });
 
-  // REST API: GET /api/rtpmidi/discover (_apple-midi._udp mDNS browser returning channel/session instance_name + workstation hostname)
+  // REST API: GET /api/rtpmidi/stats (live Ctrl/Data handshake & MTC packet telemetry)
+  server.on("/api/rtpmidi/stats", HTTP_GET, [](AsyncWebServerRequest *request) {
+    JSONVar obj;
+    obj["mtcEnabled"] = mtc_reader_enabled;
+    obj["ctrlConn"]   = mtc_ctrl_connected;
+    obj["dataConn"]   = mtc_data_connected;
+    obj["lastSender"] = mtc_last_sender;
+    obj["mtcTimecode"] = mtc_timecode_str;
+    obj["rxPkts"]     = (double)mtc_rx_pkt_count;
+    obj["rxQf"]       = (double)mtc_rx_qf_count;
+    obj["rxSysex"]    = (double)mtc_rx_sysex_count;
+    obj["lastDiag"]   = mtc_last_rtp_diag;
+    request->send(200, "application/json", JSON.stringify(obj));
+  });
+
+  // REST API: GET /api/rtpmidi/discover (Non-blocking Core 1 two-pass _apple-midi._udp mDNS browser returning session + hostname)
   server.on("/api/rtpmidi/discover", HTTP_GET, [](AsyncWebServerRequest *request) {
-    mdns_result_t *results = NULL;
-    esp_err_t err = mdns_query_ptr("_apple-midi", "_udp", 1800, 24, &results);
-    JSONVar arr = JSON.parse("[]");
-    String myIp = getNetworkIPStr();
-    if (err == ESP_OK && results != NULL) {
-      for (mdns_result_t *r = results; r != NULL; r = r->next) {
-        String ipStr = "";
-        for (mdns_ip_addr_t *a = r->addr; a != NULL; a = a->next) {
-          if (a->addr.type == ESP_IPADDR_TYPE_V4) {
-            ipStr = IPAddress(a->addr.u_addr.ip4.addr).toString();
-            break;
-          }
-        }
-        if (ipStr.length() == 0) continue;
-        uint16_t p = r->port;
-        if (ipStr == myIp && (p == activeRtpMidiBoundPort || p == activeMtcBoundPort)) continue;
+    bool forceStart = request->hasParam("start") && request->getParam("start")->value() == "1";
+    bool isPoll = request->hasParam("poll") && request->getParam("poll")->value() == "1";
 
-        String hostName = (r->hostname != NULL) ? String(r->hostname) : "";
-        String sessName = (r->instance_name != NULL) ? String(r->instance_name) : "";
-        String roleTag = "";
-        for (size_t t = 0; t < r->txt_count; t++) {
-          if (r->txt[t].key != NULL && strcmp(r->txt[t].key, "role") == 0 && r->txt[t].value != NULL) {
-            roleTag = String(r->txt[t].value);
-          }
-        }
-
-        JSONVar item;
-        item["session"]  = sessName.length() > 0 ? sessName : hostName;
-        item["hostname"] = hostName;
-        item["ip"]       = ipStr;
-        item["port"]     = (int)p;
-        item["role"]     = roleTag;
-        String display   = sessName.length() > 0 ? sessName : hostName;
-        item["name"]     = display + (roleTag.length() > 0 ? (" [" + roleTag + "]") : "");
-        arr[arr.length()] = item;
-      }
+    if (forceStart) {
+      midiScanRequested = true;
+      JSONVar resp;
+      resp["scanning"] = true;
+      resp["peers"] = JSON.parse("[]");
+      request->send(200, "application/json", JSON.stringify(resp));
+      return;
     }
-    if (results != NULL) mdns_query_results_free(results);
-    request->send(200, "application/json", JSON.stringify(arr));
+
+    if (isPoll) {
+      if (midiScanRequested || midiScanInProgress) {
+        JSONVar resp;
+        resp["scanning"] = true;
+        resp["peers"] = JSON.parse("[]");
+        request->send(200, "application/json", JSON.stringify(resp));
+        return;
+      }
+    } else if (discoveredMidiCount == 0 && !midiScanInProgress) {
+      // Direct synchronous fallback only if an external client hits /api/rtpmidi/discover without ?start=1
+      runAppleMidiMdnsScan();
+    }
+
+    JSONVar arr = JSON.parse("[]");
+    for (int i = 0; i < discoveredMidiCount; i++) {
+      JSONVar item;
+      item["session"]  = discoveredMidiPeers[i].session;
+      item["hostname"] = discoveredMidiPeers[i].hostname;
+      item["ip"]       = discoveredMidiPeers[i].ip;
+      item["port"]     = (int)discoveredMidiPeers[i].port;
+      item["role"]     = discoveredMidiPeers[i].role;
+      item["name"]     = discoveredMidiPeers[i].session + (discoveredMidiPeers[i].role.length() > 0 ? (" [" + discoveredMidiPeers[i].role + "]") : "");
+      arr[arr.length()] = item;
+    }
+
+    if (isPoll) {
+      JSONVar resp;
+      resp["scanning"] = false;
+      resp["peers"] = arr;
+      request->send(200, "application/json", JSON.stringify(resp));
+    } else {
+      request->send(200, "application/json", JSON.stringify(arr));
+    }
   });
 
   // REST API: POST /api/rtpmidi/invite (Auto-enables MTC when invited for MTC; runs socket work safely on Core 1)
@@ -5846,7 +6258,8 @@ void loop() {
                         cuesystem_ack_active || promptside_state == "go" || msc_state == "go" ||
                         midi_active_red || osc_active_red || nmos_program_active || osccue_state == "go" ||
                         (isVmix() && vmix_tally_val > 0) ||
-                        (isSACN() && (sacn_active_red || sacn_active_green || sacn_active_yellow || sacn_active_blue || sacn_active_purple || sacn_active_orange)));
+                        (isSACN() && (sacn_active_red || sacn_active_green || sacn_active_yellow || sacn_active_blue || sacn_active_purple || sacn_active_orange)) ||
+                        (mtc_reader_enabled && lastMTCTime > 0 && (millis() - lastMTCTime < 3000UL)));
     if (isLiveOnAir) {
       last_user_or_tally_act = millis();
       if (screen_dimmed) {
@@ -5868,21 +6281,41 @@ void loop() {
     needMtcInvite = false;
     startMidiReceivers();
     if (doRtp && rtpmidi_peer_host.length() > 0 && activeRtpMidiBoundPort > 0) {
+      rtpmidi_local_ssrc = generateAppleMidiSSRC(0x41544F4D);
+      rtpmidi_ctrl_connected = false;
+      rtpmidi_data_connected = false;
+      rtpmidi_session_connected = false;
+      rtpmidi_data_in_retries = 0;
       IPAddress targetIP = resolveMidiHost(rtpmidi_peer_host);
       if (targetIP != IPAddress(0, 0, 0, 0)) {
         String sess = rtpmidi_session_name.length() > 0 ? rtpmidi_session_name : listenerDeviceName;
-        uint32_t ssrc = isMSCRTPMidi() ? 0x4D534331 : 0x41544F4D;
-        sendAppleMidiInvite(rtpMidiCtrlUdp, targetIP, (uint16_t)rtpmidi_peer_port, ssrc, sess);
+        rtpmidi_peer_ip = targetIP;
+        rtpmidi_peer_ctrl_port = (uint16_t)rtpmidi_peer_port;
+        rtpmidi_peer_data_port = (uint16_t)(rtpmidi_peer_port + 1);
+        sendAppleMidiInvite(rtpMidiCtrlUdp, targetIP, (uint16_t)rtpmidi_peer_port, rtpmidi_local_ssrc, sess);
       }
     }
     if (doMtc && mtc_reader_enabled && mtc_peer_host.length() > 0) {
+      mtc_local_ssrc = generateAppleMidiSSRC(0x4D544331);
+      mtc_ctrl_connected = false;
+      mtc_data_connected = false;
+      mtc_session_connected = false;
+      mtc_data_in_retries = 0;
+      mtc_ck_warmup_left = 0;
+      mtc_rx_pkt_count = 0;
+      mtc_rx_qf_count = 0;
+      mtc_rx_sysex_count = 0;
+      mtc_qframe_mask = 0;
       IPAddress targetIP = resolveMidiHost(mtc_peer_host);
       if (targetIP != IPAddress(0, 0, 0, 0)) {
         String sess = mtc_session_name.length() > 0 ? mtc_session_name : (listenerDeviceName + "-MTC");
+        mtc_peer_ip = targetIP;
+        mtc_peer_ctrl_port = (uint16_t)mtc_peer_port;
+        mtc_peer_data_port = (uint16_t)(mtc_peer_port + 1);
         if (activeMtcBoundPort > 0) {
-          sendAppleMidiInvite(mtcCtrlUdp, targetIP, (uint16_t)mtc_peer_port, 0x4D544331, sess);
+          sendAppleMidiInvite(mtcCtrlUdp, targetIP, (uint16_t)mtc_peer_port, mtc_local_ssrc, sess);
         } else if (activeRtpMidiBoundPort > 0 && (uint16_t)mtc_rtpmidi_port == activeRtpMidiBoundPort) {
-          sendAppleMidiInvite(rtpMidiCtrlUdp, targetIP, (uint16_t)mtc_peer_port, 0x4D544331, sess);
+          sendAppleMidiInvite(rtpMidiCtrlUdp, targetIP, (uint16_t)mtc_peer_port, mtc_local_ssrc, sess);
         }
       }
     }
@@ -5892,6 +6325,14 @@ void loop() {
   processIncomingTSL();
   processTallyMidiReceivers();
   processMtcMidiReceivers();
+
+  // 1.1 Process on-demand two-pass mDNS AppleMIDI discovery on Core 1 (never stalls AsyncWebServer)
+  if (midiScanRequested && !midiScanInProgress) {
+    midiScanRequested = false;
+    midiScanInProgress = true;
+    runAppleMidiMdnsScan();
+    midiScanInProgress = false;
+  }
 
   // 1.2 Process on-demand Art-Net ArtPoll & ANSI E1.31 Universe Discovery (Core 1 safe)
   if (sacnArtnetScanRequested) {
